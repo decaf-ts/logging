@@ -4,6 +4,7 @@ import {
   LoggingContext,
   LoggingFilter,
   LogMeta,
+  LogRecord,
   StringLike,
   Theme,
   ThemeOption,
@@ -23,6 +24,50 @@ import { LoggedEnvironment } from "./environment";
 import { getObjectName, isClass, isFunction, isInstance } from "./utils";
 
 export const ROOT_CONTEXT_SYMBOL = Symbol("MiniLoggerRootContext");
+
+/**
+ * @description Envelope keys owned by the logging engine rather than by callers.
+ * @summary Structured backends (pino/winston) write these fields themselves to describe the log entry. Caller-supplied `meta` must never be allowed to spoof or overwrite them, so they are stripped before metadata is merged into an emitted record. The reserved keys are: `level`, `time`, `timestamp`, `pid`, `hostname`, `name`, `msg`, `message`, `err`, `stack`, `errorCode`, `errorName`, `action`, `actionCode`, `context`, `correlationId`.
+ * @const {ReadonlySet<string>} RESERVED_LOG_META_KEYS
+ * @memberOf module:Logging
+ */
+export const RESERVED_LOG_META_KEYS: ReadonlySet<string> = new Set([
+  "level",
+  "time",
+  "timestamp",
+  "pid",
+  "hostname",
+  "name",
+  "msg",
+  "message",
+  "err",
+  "stack",
+  "errorCode",
+  "errorName",
+  "action",
+  "actionCode",
+  "context",
+  "correlationId",
+]);
+
+/**
+ * @description Removes reserved envelope keys from caller-supplied metadata.
+ * @summary Returns a shallow copy of `meta` without any {@link RESERVED_LOG_META_KEYS}, so adapters can merge user metadata without letting it override engine-owned fields. Non-reserved keys are preserved unchanged, and the original object is never mutated.
+ * @param {LogMeta} [meta] - The caller-supplied metadata to sanitize.
+ * @return {LogMeta | undefined} A sanitized copy, or the original `undefined`/empty input.
+ * @function stripReservedLogMeta
+ * @memberOf module:Logging
+ */
+export const stripReservedLogMeta = (
+  meta: LogMeta | undefined
+): LogMeta | undefined => {
+  if (!meta) return meta;
+  const sanitized: LogMeta = {};
+  Object.keys(meta).forEach((key) => {
+    if (!RESERVED_LOG_META_KEYS.has(key)) sanitized[key] = meta[key];
+  });
+  return sanitized;
+};
 
 /**
  * @description A minimal logger implementation.
@@ -276,6 +321,30 @@ export class MiniLogger implements Logger {
     action?: string,
     actionCode?: number
   ): string {
+    return this.renderRecord(
+      this.buildRecord(level, message, error, meta, action, actionCode)
+    );
+  }
+
+  /**
+   * @description Normalizes a log call into a single structured {@link LogRecord}.
+   * @summary The first half of the normalize→render→emit contract: it captures the active configuration and context, applies the configured {@link LoggingFilter} chain to the message (and metadata), extracts error details (`code`, `name`, stack label and rendered stack) and resolves timestamp/correlation fields. Every logging method funnels through here, so all backends see the same normalized fields rather than re-deriving them. Adapters override {@link MiniLogger.emit} rather than this method unless they need to change normalization itself.
+   * @param {LogLevel} [level] - The severity level for the entry. Omitted (`undefined`) when building an action record.
+   * @param {StringLike | Error} message - The message to normalize, or an {@link Error} whose message should be used.
+   * @param {Error} [error] - Optional error to extract stack trace and code/name metadata from.
+   * @param {LogMeta} [meta] - Optional structured metadata; retained only when display is enabled or the entry is an action.
+   * @param {string} [action] - The action name; its presence marks the record as an action entry.
+   * @param {number} [actionCode] - Optional numeric code accompanying the action name.
+   * @return {LogRecord} The normalized record shared by every renderer and adapter.
+   */
+  protected buildRecord(
+    level: LogLevel | undefined,
+    message: StringLike | Error,
+    error?: Error,
+    meta?: LogMeta,
+    action?: string,
+    actionCode?: number
+  ): LogRecord {
     const styleEnabled = Boolean(this.config("style"));
     const separator = this.config("separator");
     const app = Logging.getConfig().app;
@@ -312,8 +381,10 @@ export class MiniLogger implements Logger {
     let stackLabel: string | undefined;
     let errorCode: number | undefined;
     let errorName: string | undefined;
+    let caught: Error | undefined;
     if (error || message instanceof Error) {
       const candidate = error || (message as Error);
+      caught = candidate;
       const candidateCode = (candidate as { code?: unknown }).code;
       if (typeof candidateCode === "number") {
         errorCode = candidateCode;
@@ -332,32 +403,64 @@ export class MiniLogger implements Logger {
       }
     }
 
-    const applyTheme = (value: string, type: string) =>
-      styleEnabled ? Logging.theme(value, type as any, level) : value;
-
-    const payload: LogParameterPayload = {
-      config: configSnapshot,
+    return {
       level,
+      message: rawMessage,
       context: contextSegments,
-      timestamp,
-      app: typeof app === "string" && app.length ? app : undefined,
-      separator,
-      correlationId,
-      rawMessage,
-      filteredMessage,
       meta: metaPayload,
-      metaString: filteredMetaString,
-      stack,
-      stackLabel,
+      error: caught,
+      timestamp,
+      correlationId,
       action,
       actionCode,
       errorCode,
       errorName,
+      stack,
+      stackLabel,
+      filteredMessage,
+      metaString: filteredMetaString,
+      config: configSnapshot,
+      app: typeof app === "string" && app.length ? app : undefined,
+      separator,
+    };
+  }
+
+  /**
+   * @description Renders a normalized {@link LogRecord} into its final output string.
+   * @summary The second half of the normalize→render→emit contract: it maps the record onto the log-parameter pattern, applies theme styling when enabled, and serializes according to the configured {@link LoggingMode} - `json` emits a JSON object from every known parameter, `raw` emits the compiled pattern (appending `metaString` when the pattern does not already include meta). Status/level gating happens in {@link MiniLogger.log}, not here, so this method always renders the record it is given.
+   * @param {LogRecord} record - The normalized record to render.
+   * @return {string} The fully rendered output line or JSON string for the configured format.
+   * @throws {Error} When the configured format is not supported.
+   */
+  protected renderRecord(record: LogRecord): string {
+    const level = record.level;
+    const styleEnabled = Boolean(record.config.style);
+    const applyTheme = (value: string, type: string) =>
+      styleEnabled ? Logging.theme(value, type as any, level) : value;
+
+    const payload: LogParameterPayload = {
+      config: record.config,
+      level,
+      context: record.context,
+      timestamp: record.timestamp,
+      app: record.app,
+      separator: record.separator,
+      correlationId: record.correlationId,
+      rawMessage: record.message,
+      filteredMessage: record.filteredMessage,
+      meta: record.meta,
+      metaString: record.metaString,
+      stack: record.stack,
+      stackLabel: record.stackLabel,
+      action: record.action,
+      actionCode: record.actionCode,
+      errorCode: record.errorCode,
+      errorName: record.errorName,
       applyTheme,
     };
 
     const configuredPattern = this.config("pattern");
-    const defaultPattern = configSnapshot.pattern || "";
+    const defaultPattern = record.config.pattern || "";
     const pattern = configuredPattern.length
       ? configuredPattern
       : defaultPattern;
@@ -384,10 +487,10 @@ export class MiniLogger implements Logger {
         let generated = this.normalizePatternSpacing(
           renderPattern(definition, rendered)
         );
-        if (!definition.includesMeta && filteredMetaString) {
+        if (!definition.includesMeta && record.metaString) {
           generated = generated
-            ? `${generated} ${filteredMetaString}`
-            : filteredMetaString!;
+            ? `${generated} ${record.metaString}`
+            : record.metaString;
         }
         return generated;
       }
@@ -451,6 +554,21 @@ export class MiniLogger implements Logger {
   }
 
   /**
+   * @description Renders and writes a normalized {@link LogRecord} to the console.
+   * @summary The final step of the normalize→render→emit contract. Action entries (those carrying an `action`) are always written through `console.log` and bypass level routing, while severity entries are dispatched to the console method resolved by {@link MiniLogger.methodFor}. Backends such as pino and winston override this method to forward the record to their native driver, so this is the single extension point for output.
+   * @param {LogRecord} record - The normalized record to render and emit.
+   * @return {void}
+   */
+  protected emit(record: LogRecord): void {
+    const formatted = this.renderRecord(record);
+    if (record.action !== undefined) {
+      this.write(console.log, formatted);
+      return;
+    }
+    this.write(this.methodFor(record.level as LogLevel), formatted);
+  }
+
+  /**
    * @description Logs a message with the specified log level.
    * @summary Checks if the message should be logged based on the current log level, then uses the appropriate console method to output the formatted log.
    * @param {LogLevel} level - The log level of the message.
@@ -466,7 +584,7 @@ export class MiniLogger implements Logger {
   ): void {
     const confLvl = this.config("level") as LogLevel;
     if (NumericLogLevels[confLvl] < NumericLogLevels[level]) return;
-    this.write(this.methodFor(level), this.createLog(level, msg, error, meta));
+    this.emit(this.buildRecord(level, msg, error, meta));
   }
 
   /**
@@ -494,9 +612,8 @@ export class MiniLogger implements Logger {
     const code = typeof codeOrMeta === "number" ? codeOrMeta : undefined;
     const resolvedMeta =
       typeof codeOrMeta === "number" ? meta : (codeOrMeta as LogMeta);
-    this.write(
-      console.log,
-      this.createLog(undefined, "", undefined, resolvedMeta, action, code)
+    this.emit(
+      this.buildRecord(undefined, "", undefined, resolvedMeta, action, code)
     );
   }
 

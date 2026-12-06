@@ -640,4 +640,48 @@ describe("PinoLogger", () => {
     const logged = pinoInstance?.__calls.info.at(-1);
     expect(logged).toContain(JSON.stringify(metaPayload));
   });
+
+  it("forwards pinoOptions while keeping decaf-controlled keys authoritative", () => {
+    const pinoOptions = {
+      redact: ["password"],
+      serializers: { userId: (value: string) => `user:${value}` },
+      formatters: { level: (label: string) => ({ level: label }) },
+      hooks: { logMethod: jest.fn() },
+      base: { service: "svc" },
+      mixin: () => ({ traceId: "t1" }),
+      level: "debug",
+      name: "Ignored",
+      customLevels: { own: 1 },
+      useOnlyCustomLevels: false,
+      timestamp: true,
+    };
+    new PinoLogger("Ctx", { pinoOptions });
+
+    // @ts-expect-error jest
+    const [options] = getPinoFactory().mock.calls.at(-1) ?? [];
+    expect(options).toMatchObject({
+      redact: ["password"],
+      serializers: pinoOptions.serializers,
+      formatters: pinoOptions.formatters,
+      hooks: pinoOptions.hooks,
+      base: { service: "svc" },
+      mixin: pinoOptions.mixin,
+      level: LogLevel.trace,
+      name: "Ctx",
+      customLevels,
+      useOnlyCustomLevels: true,
+    });
+    expect(options.timestamp).toBe(false);
+  });
+
+  it("leaves the destination undefined when a worker transport is configured", () => {
+    const sink: DestinationStream = { write: jest.fn() } as unknown as DestinationStream;
+    new PinoLogger("Ctx", {
+      transports: [sink],
+      pinoOptions: { transport: { target: "pino/file" } },
+    });
+    // @ts-expect-error jest
+    const [, destination] = getPinoFactory().mock.calls.at(-1) ?? [];
+    expect(destination).toBeUndefined();
+  });
 });

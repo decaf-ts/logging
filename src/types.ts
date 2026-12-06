@@ -12,6 +12,51 @@ export type StringLike = string | { toString: () => string };
 export type LogMeta = Record<string, unknown>;
 
 /**
+ * @description A minimal, internal structured form of a single log entry.
+ * @summary Built once by {@link MiniLogger} and shared by every renderer and adapter, so the console, pino and winston backends all start from the same normalized fields instead of re-deriving them from a formatted string. The rendered-only fields (`filteredMessage`, `metaString`, `stack`, `stackLabel`) let the default renderer stay byte-identical to the pre-record pipeline.
+ * @typedef {object} LogRecord
+ * @property {LogLevel} [level] - The severity level. Omitted (`undefined`) for action entries, which carry no level.
+ * @property {string} message - The raw message exactly as supplied to the logger: the literal string, or the `message` of an {@link Error} argument. It is never mutated by filters.
+ * @property {string[]} context - The resolved context segments (class, method, etc.) joined by the renderer to form the context column.
+ * @property {LogMeta} [meta] - The structured metadata to render, present only when metadata was supplied and display is enabled (or the entry is an action, whose meta is always shown).
+ * @property {Error} [error] - The {@link Error} the entry describes, whether passed explicitly or supplied as the message itself.
+ * @property {string} [timestamp] - ISO-8601 timestamp captured when `config.timestamp` is enabled; `undefined` otherwise.
+ * @property {string} [correlationId] - The configured correlation identifier, stringified for safe rendering and adapter passthrough.
+ * @property {string} [action] - The action name for a level-less action entry. Its presence marks the record as an action and routes it through the always-enabled channel.
+ * @property {number} [actionCode] - The optional numeric classification code that accompanies an action name.
+ * @property {number} [errorCode] - The numeric `code` carried by the error object, when present.
+ * @property {string} [errorName] - The non-empty `name` carried by the error object, when present.
+ * @property {string} [stack] - The fully rendered stack suffix (label plus styled trace, prefixed for inline rendering). Distinct from {@link LogRecord.stackLabel}: `stack` is the display-ready block, while `stackLabel` is only its leading label.
+ * @property {string} [stackLabel] - The human-readable label introducing the stack trace (the filtered message, or the error message when no string message was supplied). This is the bare label extracted from the rendered `stack`.
+ * @property {string} filteredMessage - The message after the configured {@link LoggingFilter} chain has run. This is what renderers display, and it differs from `message` whenever filters rewrite the text.
+ * @property {string} [metaString] - The filtered JSON/string rendering of `meta`, produced once so the default renderer and adapters share the same metadata text.
+ * @property {LoggingConfig} config - A snapshot of the logger configuration captured at record-build time, so later config changes cannot retroactively alter an in-flight record.
+ * @property {string} [app] - The configured application name, surfaced in the output when the pattern references it.
+ * @property {string} [separator] - The configured component separator captured for this record.
+ * @memberOf module:Logging
+ */
+export type LogRecord = {
+  level?: LogLevel;
+  message: string;
+  context: string[];
+  meta?: LogMeta;
+  error?: Error;
+  timestamp?: string;
+  correlationId?: string;
+  action?: string;
+  actionCode?: number;
+  errorCode?: number;
+  errorName?: string;
+  stack?: string;
+  stackLabel?: string;
+  filteredMessage: string;
+  metaString?: string;
+  config: LoggingConfig;
+  app?: string;
+  separator?: string;
+};
+
+/**
  * @description A generic function signature for loosely typed callbacks.
  * @summary This type covers variadic functions where the arguments and return types are not constrained, which enables the logging layer to accept any callable.
  * @typedef {function(...any[]): any} AnyFunction
@@ -258,12 +303,14 @@ export interface LoggingFilter {
  * @property {boolean} [timestamp] - Whether to include timestamps in log messages.
  * @property {string} [timestampFormat] - The format for timestamps.
  * @property {boolean} [context] - Whether to include context information in log messages.
+ * @property {boolean} [meta] - Whether to render structured metadata in the output. Action entries render their metadata regardless of this setting.
  * @property {Theme} [theme] - The theme to use for styling log messages.
  * @property {LoggingMode} format - The output format for log messages.
  * @property {string} pattern - The pattern to use for formatting log messages.
  * @property {(string|number)} [correlationId] - A correlation ID for tracking related log messages.
  * @property {(string[]|LoggingFilter[])} [filters] - An array of filters to apply to log messages.
  * @property {TRANSPORT[]} [transports] - An array of transports to use for logging.
+ * @property {Record<string, unknown>} [pinoOptions] - Native pino driver options forwarded to the pino constructor (e.g. `redact`, `serializers`, `transport`). Decaf-owned keys stay controlled by the adapter.
  * @memberOf module:Logging
  */
 export type LoggingConfig<TRANSPORT = object> = {
@@ -284,6 +331,11 @@ export type LoggingConfig<TRANSPORT = object> = {
   correlationId?: string | number;
   filters?: string[] | LoggingFilter[];
   transports?: TRANSPORT[];
+  /**
+   * @description Native pino driver options forwarded to the pino constructor.
+   * @summary Lets consumers pass through pino-native capabilities such as `redact`, `serializers`, `formatters`, `hooks`, `base`, `mixin` and `transport` without the adapter re-implementing them. Decaf-owned keys (`level`, `name`, `customLevels`, `useOnlyCustomLevels`, `timestamp`) remain controlled by the adapter so level mapping and the timestamp contract stay consistent.
+   */
+  pinoOptions?: Record<string, unknown>;
 };
 
 /**

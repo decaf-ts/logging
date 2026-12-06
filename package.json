@@ -114,12 +114,20 @@
     "winston": "^3.17.0"
   },
   "dependencies": {
-    "styled-string-builder": "latest",
-    "typed-object-accumulator": "latest"
+    "styled-string-builder": "^3.0.3",
+    "typed-object-accumulator": "^1.0.6"
   },
-  "optionalDependencies": {
+  "peerDependencies": {
     "pino": "^10.1.0",
     "winston": "^3.17.0"
+  },
+  "peerDependenciesMeta": {
+    "pino": {
+      "optional": true
+    },
+    "winston": {
+      "optional": true
+    }
   },
   "overrides": {
     "open": "^11.0.0",
