@@ -101,7 +101,7 @@
     "telemetry"
   ],
   "author": "Tiago Venceslau and Contributors",
-  "license": "MIT",
+  "license": "MPL-2.0",
   "bugs": {
     "url": "https://github.com/decaf-ts/logging/issues"
   },
