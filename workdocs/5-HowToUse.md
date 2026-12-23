@@ -37,8 +37,8 @@ Filters allow you to process log messages before they are written. You can use t
 ```typescript
 import { Logging, PatternFilter } from '@decaf-ts/logging';
 
-// Filter out passwords
-const passwordFilter = new PatternFilter(/password/i, '********');
+// Filter out passwords (PatternFilter replaces the whole match)
+const passwordFilter = new PatternFilter(/password:\s*\S+/gi, 'password: ********');
 Logging.setConfig({
   filters: [passwordFilter],
 });
@@ -175,28 +175,72 @@ Prefer the native transport mechanism of the adapter you install (Pino `transpor
 
 ### NestJS integration
 
-`@decaf-ts/for-nest` bridges decaf loggers to NestJS through `NestLoggerAdapter` and `NestBootstraper.enableLogger()`.
+`@decaf-ts/for-nest` accepts a Nest `LoggerService`/`Logger` through
+`NestBootstraper.enableLogger()`; the decaf-to-Nest adapter lives in
+`@decaf-ts/integrations/nest/pino`.
 
-- `NestLoggerAdapter` wraps any decaf `Logger` as a Nest `LoggerService`. It maps `log`, `error`, `warn`, `debug`, `verbose` and `fatal`, resolves the trailing string as the logger context, and preserves an `Error` (or stack string) and object parameters.
+- `NestLoggerAdapter` / `toNestLoggerService` (from `@decaf-ts/integrations/nest/pino`) wrap a decaf `Logger` as a Nest `LoggerService`. They map `log`, `error`, `warn`, `debug`, `verbose` and `fatal`, resolve the trailing string as the logger context, and preserve an `Error` (or stack string) and object parameters.
 - `PinoLogger.log(message, context)` accepts the Nest-style `(message, context)` call shape directly, so the message is not dropped when Pino is used behind a Nest `LoggerService`.
-- `NestBootstraper.enableLogger()` accepts either a decaf `Logger` (wrapped automatically) or an existing Nest `LoggerService` (used unchanged).
+- `NestBootstraper.enableLogger()` accepts a Nest `LoggerService` or Nest `Logger`; adapt a decaf logger first with `toNestLoggerService(...)`.
 
 ```typescript
 import { NestFactory } from '@nestjs/core';
 import { Logging } from '@decaf-ts/logging';
-import { NestBootstraper, NestLoggerAdapter } from '@decaf-ts/for-nest';
+import { NestBootstraper } from '@decaf-ts/for-nest';
+import {
+  NestLoggerAdapter,
+  toNestLoggerService,
+} from '@decaf-ts/integrations/nest/pino';
 import { AppModule } from './app.module';
 
 const app = await NestFactory.create(AppModule);
 
-// Pass a decaf logger; enableLogger wraps it in NestLoggerAdapter.
-NestBootstraper.initialize(app).enableLogger(Logging.get());
+// Adapt a decaf logger to Nest's LoggerService, then install it.
+NestBootstraper.initialize(app).enableLogger(toNestLoggerService(Logging.get()));
 
 // Or pass an existing Nest LoggerService untouched.
 NestBootstraper.enableLogger(myNestLoggerService);
 
 // The adapter can also be constructed directly when a specific logger is needed.
 const loggerService = new NestLoggerAdapter(Logging.for('MyService'));
+```
+
+## Action entries
+
+`action(name, code?, meta?)` emits a level-less named event. Action entries
+always print regardless of the configured level, and their metadata is rendered
+regardless of the `meta` setting. In JSON mode they are emitted through the
+backend's always-enabled channel with `action` / `actionCode` fields.
+
+```typescript
+import { Logging } from '@decaf-ts/logging';
+
+const logger = Logging.for('Audit');
+logger.action('user.login', 1001, { userId: 'u1' });
+```
+
+## Custom fields
+
+Register a `LogParameterDescriptor` (`key`, `render`, optional `shouldInclude`
+and `style`) with `Logging.register(...)`; remove it with
+`Logging.unregister(key)`. Registered fields are available to the raw pattern
+renderer (`{key}` in `pattern`) and to JSON output.
+
+```typescript
+import { Logging, LoggingMode } from '@decaf-ts/logging';
+
+Logging.register({
+  key: 'requestId',
+  shouldInclude: (payload) => Boolean(payload.meta?.requestId),
+  render: (payload) => String(payload.meta?.requestId),
+  style: (rendered, payload) => payload.applyTheme(rendered, 'id'),
+});
+
+Logging.setConfig({
+  format: LoggingMode.RAW,
+  pattern: '{level} [{timestamp}] {context} {message} {requestId} {meta}',
+  meta: true,
+});
 ```
 
 ## `LoggedEnvironment`
@@ -226,6 +270,10 @@ The `LoggedClass` is an abstract base class that provides a pre-configured logge
 import { LoggedClass } from '@decaf-ts/logging';
 
 class MyService extends LoggedClass {
+  constructor() {
+    super();
+  }
+
   doSomething() {
     this.log.info('Doing something...');
   }
@@ -264,3 +312,40 @@ class MyBenchmarkedService {
   }
 }
 ```
+
+### Other decorators
+
+`@debug()`, `@info()`, `@verbose(verbosity?)`, `@silly()`, and `@trace()` are
+convenience wrappers around `@log(...)`. `@final()` marks a method descriptor
+non-configurable.
+
+## FAQ and known issues
+
+- **Which log levels exist?** `benchmark`, `fatal`, `critical`, `error`, `warn`,
+  `info`, `verbose`, `debug`, `trace`, `silly` (ordered most to least severe).
+  `NumericLogLevels` assigns their filter values; the configured `level` is the
+  minimum severity that is emitted.
+- **Why is my `silly`/`verbose` message missing?** Both also honor
+  `LoggingConfig.verbose`; pass a verbosity `<= config.verbose` (default `0`).
+- **Do filters sanitize metadata?** No. Filters transform only the rendered
+  message; pass secrets in neither `meta` nor the message, or redact before
+  logging. See the security-scope notes above.
+- **Why did a key in my `meta` disappear in JSON mode?** Reserved envelope keys
+  are stripped from caller metadata; use a non-reserved field name or a custom
+  log parameter.
+- **Do I need to install Pino or Winston?** No, only for the adapter you import
+  (`@decaf-ts/logging/pino` or `@decaf-ts/logging/winston`); both are optional
+  peer dependencies and the default `MiniLogger` works without them.
+- **How do I install a pre-built Pino/Winston instance?** Use
+  `Logging.setFactory((context, config) => PinoFactory(context, config, instance))`
+  or the equivalent for `WinstonFactory`; the driver is the factory's third
+  argument.
+- **How do I add a field to raw and JSON output?** Call `Logging.register(...)`
+  and include `{key}` in `pattern`; JSON output automatically renders all
+  registered keys.
+- **What is the default output?** `DefaultLoggingConfig` uses raw format,
+  `LogLevel.info`, timestamp on (`HH:mm:ss.SSS`), style off, `meta: true`,
+  and pattern `"{level} [{timestamp}] {app} {context} {separator} {message} {stack}"`.
+- **Does `LoggedClass` expose `logCtx`?** No. `LoggedClass` only provides the
+  protected `log` getter (`Logging.for(this)`). Service/repository classes that
+  extend the core service classes use their `logCtx(...)` helper instead.
