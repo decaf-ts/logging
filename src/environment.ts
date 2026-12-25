@@ -65,6 +65,17 @@ export type AccumulatedEnvironment<T extends object = any> =
 const EmptyValue = Symbol("EnvironmentEmpty");
 const ModelSymbol = Symbol("EnvironmentModel");
 
+let environmentRevision = 0;
+
+/**
+ * @description Returns the current monotonic environment revision counter.
+ * @summary The counter starts at zero and increments each time {@link Environment.expand} defines environment properties or a configured environment property is assigned through its setter. {@link Logging.getConfigVersion} combines this revision with its own configuration revision so cached logging configuration snapshots are invalidated after environment mutations.
+ * @function getEnvironmentRevision
+ * @return {number} The current environment revision token.
+ * @memberOf module:Logging
+ */
+export const getEnvironmentRevision = (): number => environmentRevision;
+
 const camelCasePattern = /^[a-z][a-zA-Z0-9]*$/;
 
 export class Environment<T extends object> extends ObjectAccumulator<T> {
@@ -148,13 +159,14 @@ export class Environment<T extends object> extends ObjectAccumulator<T> {
 
   /**
    * @description Expands an object into the environment.
-   * @summary This method defines lazy properties that first consult runtime variables before falling back to seeded values.
+   * @summary This method defines lazy properties that first consult runtime variables before falling back to seeded values. Each property defined here increments the environment revision returned by {@link getEnvironmentRevision}, and each later assignment through the generated property setter increments it again, invalidating cached logging configuration snapshots.
    * @template V - The type of the object being expanded.
    * @param {V} value - The object to expose through environment getters and setters.
    * @return {void}
    */
   protected override expand<V extends object>(value: V): void {
     Object.entries(value).forEach(([k, v]) => {
+      environmentRevision++;
       Environment.mergeModel((this as any)[ModelSymbol], k, v);
       Object.defineProperty(this, k, {
         get: () => {
@@ -172,6 +184,7 @@ export class Environment<T extends object> extends ObjectAccumulator<T> {
         },
         set: (val: V[keyof V]) => {
           v = val;
+          environmentRevision++;
         },
         configurable: true,
         enumerable: true,

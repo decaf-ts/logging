@@ -377,7 +377,12 @@ describe("PinoLogger", () => {
     ]);
 
     const cleared = scoped.clear();
-    expect(cleared).toBe(scoped);
+    expect(cleared).not.toBe(scoped);
+    expect(cleared).toBeInstanceOf(PinoLogger);
+    expect((scoped as unknown as MiniLogger)["context"]).toEqual([
+      "Ctx",
+      "Child",
+    ]);
     expect((cleared as unknown as MiniLogger)["context"]).toEqual(["Ctx"]);
 
     const next = cleared.for("Next");
@@ -405,6 +410,33 @@ describe("PinoLogger", () => {
       "Ctx",
       "Next",
     ]);
+  });
+
+  it("keeps for/clear overrides local without mutating parent or sibling conf", () => {
+    const logger = new PinoLogger("Ctx", { level: LogLevel.info, verbose: 1 });
+    const scoped = logger.for("Child", { verbose: 4 });
+    expect(scoped).not.toBe(logger);
+    expect((logger as any).context).toEqual(["Ctx"]);
+    expect((logger as any).config("verbose")).toBe(1);
+    expect((scoped as any).context).toEqual(["Ctx", "Child"]);
+    expect((scoped as any).config("verbose")).toBe(4);
+
+    const cleared = scoped.clear();
+    expect(cleared).toBeInstanceOf(PinoLogger);
+    expect(cleared).not.toBe(scoped);
+    expect((scoped as any).context).toEqual(["Ctx", "Child"]);
+    expect((scoped as any).config("verbose")).toBe(4);
+    expect((cleared as any).context).toEqual(["Ctx"]);
+    expect((cleared as any).config("verbose")).toBe(4);
+
+    const sibling = logger.for("Sibling");
+    expect((sibling as any).context).toEqual(["Ctx", "Sibling"]);
+    expect((sibling as any).config("verbose")).toBe(1);
+
+    scoped.setConfig({ verbose: 7 });
+    expect((scoped as any).config("verbose")).toBe(7);
+    expect((logger as any).config("verbose")).toBe(1);
+    expect((sibling as any).config("verbose")).toBe(1);
   });
 
   it("exposes level setter and getter syncing with config", () => {

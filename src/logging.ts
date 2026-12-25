@@ -1,6 +1,7 @@
 import {
   LoggerFactory,
   LoggingConfig,
+  LoggingConfigSnapshot,
   LoggingContext,
   LoggingFilter,
   LogMeta,
@@ -12,7 +13,12 @@ import {
   Logger,
 } from "./types";
 import { ColorizeOptions, style, StyledString } from "styled-string-builder";
-import { DefaultTheme, LogLevel, NumericLogLevels } from "./constants";
+import {
+  DefaultLoggingConfig,
+  DefaultTheme,
+  LogLevel,
+  NumericLogLevels,
+} from "./constants";
 import {
   compileLogPattern,
   logParameterRegistry,
@@ -20,7 +26,7 @@ import {
   renderPattern,
   LogParameterDescriptor,
 } from "./logParameters";
-import { LoggedEnvironment } from "./environment";
+import { getEnvironmentRevision, LoggedEnvironment } from "./environment";
 import { getObjectName, isClass, isFunction, isInstance } from "./utils";
 
 export const ROOT_CONTEXT_SYMBOL = Symbol("MiniLoggerRootContext");
@@ -95,6 +101,10 @@ export const stripReservedLogMeta = (
 export class MiniLogger implements Logger {
   protected context: string[];
   protected baseContext: string[];
+  private _configCache?: {
+    version: number;
+    snapshot: LoggingConfig;
+  };
 
   constructor(
     context?: string,
@@ -110,7 +120,28 @@ export class MiniLogger implements Logger {
   protected config<K extends keyof LoggingConfig>(key: K): LoggingConfig[K] {
     if (this.conf && key in this.conf)
       return this.conf[key] as LoggingConfig[K];
-    return Logging.getConfig()[key];
+    return (Logging.getConfig() as LoggingConfig)[key];
+  }
+
+  /**
+   * @description Creates a lightweight child logger without mutating the receiver.
+   * @summary Allocates the child with `Object.create(Object.getPrototypeOf(this))`, copies the receiver's own fields, then assigns fresh `baseContext`/`context` copies, the child `conf`, and the root-context marker, and clears the cached configuration snapshot. Because the prototype and copied fields are preserved, the child keeps the concrete logger subclass (`MiniLogger`, `PinoLogger`, `WinstonLogger`, or a custom subclass) and any subclass-specific state captured on the receiver.
+   * @param {string[]} context - The child's full context segments.
+   * @param {Partial<LoggingConfig>} [conf] - The child configuration override object, stored by reference on the child.
+   * @return {this} A new child logger of the same concrete type; the receiver is unchanged.
+   */
+  protected createChild(
+    context: string[],
+    conf: Partial<LoggingConfig> | undefined
+  ): this {
+    const child = Object.create(Object.getPrototypeOf(this)) as this;
+    Object.assign(child, this as unknown as Record<string, unknown>);
+    child.baseContext = [...this.baseContext];
+    child.context = [...context];
+    child.conf = conf;
+    (child as any)[ROOT_CONTEXT_SYMBOL] = [...child.baseContext];
+    child._configCache = undefined;
+    return child;
   }
 
   for(config: Partial<LoggingConfig>): this;
@@ -132,12 +163,12 @@ export class MiniLogger implements Logger {
     ...args: any[]
   ): this;
   /**
-   * @description Creates a child logger for a specific method or context.
-   * @summary Returns a new logger instance with the current context extended by the specified method name.
-   * @param {string | Function | object | Partial<LoggingConfig>} [method] - The method name, function, or configuration to create a logger for.
-   * @param {Partial<LoggingConfig>} [config] - Optional configuration to override settings.
-   * @param {...any[]} args - Additional arguments to pass to the logger factory.
-   * @return {Logger} A new logger instance for the specified method.
+   * @description Creates a lightweight child logger for a specific method, context, or configuration overlay.
+   * @summary Returns a non-mutating child view created by {@link MiniLogger.createChild}: the child preserves the concrete subclass (`MiniLogger`, `PinoLogger`, `WinstonLogger`, or a custom subclass), extends the current context with the resolved method/class name, and receives a new configuration object when an overlay is supplied (parent `conf` merged with the overlay). The receiver's context and configuration are never mutated.
+   * @param {string | Function | object | Partial<LoggingConfig>} [method] - The method name, function, class, instance, or configuration overlay to create a logger for.
+   * @param {Partial<LoggingConfig>} [config] - Optional configuration overrides merged into a new child configuration object.
+   * @param {...any[]} args - Reserved for factory compatibility.
+   * @return {this} A new lightweight child logger with the extended context and merged configuration; the receiver is unchanged.
    */
   for(
     method?:
@@ -151,17 +182,7 @@ export class MiniLogger implements Logger {
   ): this {
     let contextName: string | undefined;
     let childConfig = config;
-    const parentContext = Array.isArray(this.context)
-      ? [...this.context]
-      : typeof this.context === "string" && this.context
-        ? [this.context]
-        : [];
-    const rootCandidate = (this as any)[ROOT_CONTEXT_SYMBOL];
-    const baseContext = Array.isArray(rootCandidate)
-      ? [...rootCandidate]
-      : Array.isArray(this.baseContext)
-        ? [...this.baseContext]
-        : [];
+    const parentContext = this.getContextSegments();
 
     if (typeof method === "string") {
       contextName = method;
@@ -173,102 +194,31 @@ export class MiniLogger implements Logger {
       }
     }
 
-    let contextSegments = contextName
+    const contextSegments = contextName
       ? [...parentContext, contextName]
       : [...parentContext];
+    const conf = childConfig
+      ? { ...(this.conf || {}), ...childConfig }
+      : this.conf;
 
-    return new Proxy(this, {
-      get: (target: typeof this, p: string | symbol, receiver: any) => {
-        const result = Reflect.get(target, p, receiver);
-        if (p === "config") {
-          return new Proxy(this.config, {
-            apply: (
-              target: typeof this.config,
-              _thisArg: unknown,
-              argArray: [keyof LoggingConfig]
-            ) => {
-              const [key] = argArray;
-              if (childConfig && key !== undefined && key in childConfig) {
-                return childConfig[key];
-              }
-              return Reflect.apply(target, receiver, argArray);
-            },
-            get: (target: typeof this.config, key: string | symbol) => {
-              if (childConfig && key in childConfig)
-                return childConfig[key as keyof LoggingConfig];
-              return Reflect.get(target, key, receiver);
-            },
-          });
-        }
-        if (p === "clear") {
-          return () => {
-            contextSegments = [...baseContext];
-            return receiver;
-          };
-        }
-        if (p === "context") {
-          return contextSegments;
-        }
-        if (p === "root") {
-          return [...baseContext];
-        }
-        if (p === ROOT_CONTEXT_SYMBOL) {
-          return baseContext;
-        }
-        if (p === "for") {
-          return (...innerArgs: Parameters<MiniLogger["for"]>) => {
-            if (childConfig) {
-              const first = innerArgs[0];
-              const isContextArg =
-                typeof first === "string" ||
-                isClass(first) ||
-                isInstance(first) ||
-                isFunction(first);
-              if (isContextArg) {
-                innerArgs[1] = {
-                  ...childConfig,
-                  ...(innerArgs[1] || {}),
-                } as Partial<LoggingConfig>;
-              } else if (first && typeof first === "object") {
-                innerArgs[0] = {
-                  ...childConfig,
-                  ...(first as object),
-                };
-              }
-            }
-            const originalContext = Array.isArray(target.context)
-              ? [...target.context]
-              : typeof target.context === "string" && target.context
-                ? [target.context]
-                : [];
-            target.context = [...contextSegments];
-            try {
-              // eslint-disable-next-line prefer-spread
-              return target.for.apply(target, innerArgs);
-            } finally {
-              target.context = originalContext;
-            }
-          };
-        }
-        if (p === "getConfigSnapshot") {
-          return () => {
-            const snapshot = target.getConfigSnapshot();
-            if (childConfig) {
-              Object.assign(snapshot, childConfig);
-            }
-            return snapshot;
-          };
-        }
-        return result;
-      },
-    }) as this;
+    return this.createChild(contextSegments, conf);
   }
 
+  /**
+   * @description Resolves the effective configuration for this logger, cached by global configuration revision.
+   * @summary Overlays this logger's local `conf` on the frozen global configuration snapshot from {@link Logging.getConfig}. The result is cached per logger keyed by {@link Logging.getConfigVersion}, so repeated lookups reuse the same object until the global logging configuration or environment changes or {@link MiniLogger.setConfig} clears the cache. Record building captures this snapshot once so every field of a single {@link LogRecord} is rendered from one consistent configuration.
+   * @return {LoggingConfig} The effective configuration snapshot for this logger.
+   */
   protected getConfigSnapshot(): LoggingConfig {
-    return {
-      ...Logging.getConfig(),
-      ...(this.conf || {}),
-    } as LoggingConfig;
+    const version = Logging.getConfigVersion();
+    const cached = this._configCache;
+    if (cached && cached.version === version) return cached.snapshot;
+    const global = Logging.getConfig() as LoggingConfig;
+    const snapshot: LoggingConfig = this.conf
+      ? ({ ...global, ...this.conf } as LoggingConfig)
+      : global;
+    this._configCache = { version, snapshot };
+    return snapshot;
   }
 
   protected getContextSegments(): string[] {
@@ -328,7 +278,7 @@ export class MiniLogger implements Logger {
 
   /**
    * @description Normalizes a log call into a single structured {@link LogRecord}.
-   * @summary The first half of the normalize→render→emit contract: it captures the active configuration and context, applies the configured {@link LoggingFilter} chain to the message (and metadata), extracts error details (`code`, `name`, stack label and rendered stack) and resolves timestamp/correlation fields. Every logging method funnels through here, so all backends see the same normalized fields rather than re-deriving them. Adapters override {@link MiniLogger.emit} rather than this method unless they need to change normalization itself.
+   * @summary The first half of the normalize→render→emit contract: it captures a consistent configuration snapshot (via {@link MiniLogger.getConfigSnapshot}) and context, applies the configured {@link LoggingFilter} chain to the message (and metadata), extracts error details (`code`, `name`, stack label and rendered stack) and resolves timestamp/correlation fields. Every logging method funnels through here, so all backends see the same normalized fields rather than re-deriving them. Adapters override {@link MiniLogger.emit} rather than this method unless they need to change normalization itself.
    * @param {LogLevel} [level] - The severity level for the entry. Omitted (`undefined`) when building an action record.
    * @param {StringLike | Error} message - The message to normalize, or an {@link Error} whose message should be used.
    * @param {Error} [error] - Optional error to extract stack trace and code/name metadata from.
@@ -345,13 +295,13 @@ export class MiniLogger implements Logger {
     action?: string,
     actionCode?: number
   ): LogRecord {
-    const styleEnabled = Boolean(this.config("style"));
-    const separator = this.config("separator");
-    const app = Logging.getConfig().app;
-    const timestamp = this.config("timestamp")
+    const configSnapshot = this.getConfigSnapshot();
+    const styleEnabled = Boolean(configSnapshot.style);
+    const separator = configSnapshot.separator;
+    const app = (configSnapshot as LoggingConfig & { app?: string }).app;
+    const timestamp = configSnapshot.timestamp
       ? new Date().toISOString()
       : undefined;
-    const configSnapshot = this.getConfigSnapshot();
     const contextSegments = this.getContextSegments();
     const rawMessage =
       typeof message === "string"
@@ -365,13 +315,13 @@ export class MiniLogger implements Logger {
       configSnapshot
     );
     const isAction = action !== undefined;
-    const showMeta = isAction || Boolean(this.config("meta"));
+    const showMeta = isAction || Boolean(configSnapshot.meta);
     const metaPayload = showMeta && meta ? meta : undefined;
     const metaString = metaPayload ? this.formatMeta(metaPayload) : undefined;
     const filteredMetaString = metaString
       ? this.applyFilters(metaString, contextSegments, configSnapshot)
       : undefined;
-    const correlationIdValue = this.config("correlationId");
+    const correlationIdValue = configSnapshot.correlationId;
     const correlationId =
       correlationIdValue !== undefined && correlationIdValue !== null
         ? String(correlationIdValue)
@@ -459,15 +409,11 @@ export class MiniLogger implements Logger {
       applyTheme,
     };
 
-    const configuredPattern = this.config("pattern");
-    const defaultPattern = record.config.pattern || "";
-    const pattern = configuredPattern.length
-      ? configuredPattern
-      : defaultPattern;
+    const pattern = record.config.pattern || "";
     const definition = compileLogPattern(pattern);
     const rendered = logParameterRegistry.render(payload, definition.keys);
 
-    switch (this.config("format")) {
+    switch (record.config.format) {
       case "json": {
         const jsonValues = logParameterRegistry.render(
           payload,
@@ -495,7 +441,9 @@ export class MiniLogger implements Logger {
         return generated;
       }
       default:
-        throw new Error(`Unsupported logging format: ${this.config("format")}`);
+        throw new Error(
+          `Unsupported logging format: ${record.config.format}`
+        );
     }
   }
 
@@ -762,13 +710,14 @@ export class MiniLogger implements Logger {
   }
 
   /**
-   * @description Updates the logger configuration.
-   * @summary Merges the provided configuration with the existing configuration.
+   * @description Updates this logger's configuration locally.
+   * @summary Replaces this logger's `conf` field with a new object merging any existing local overrides with the provided configuration, then invalidates this logger's cached configuration snapshot. Parent and sibling loggers are never mutated.
    * @param {Partial<LoggingConfig>} config - The configuration options to apply.
    * @return {void}
    */
   setConfig(config: Partial<LoggingConfig>): void {
     this.conf = { ...(this.conf || {}), ...config };
+    this._configCache = undefined;
   }
 
   get root(): string[] {
@@ -776,13 +725,12 @@ export class MiniLogger implements Logger {
   }
 
   /**
-   * @description Clears any contextual overrides applied by `for`.
-   * @summary Returns the same logger instance so more contexts can be chained afterwards.
-   * @return {this} The same logger instance.
+   * @description Clears any contextual overrides applied by `for` without mutating the receiver.
+   * @summary Returns a reset child view whose context is restored to the logger's base/root context (the `baseContext`/`root` segments) while preserving this logger's configuration overrides. The receiver's context is unchanged, so callers must use the returned logger for the reset context.
+   * @return {this} A reset child logger of the same concrete type with preserved config overrides; the receiver is unchanged.
    */
   clear(): this {
-    this.context = [...this.baseContext];
-    return this;
+    return this.createChild([...this.baseContext], this.conf);
   }
 }
 
@@ -872,6 +820,10 @@ export class Logging {
   };
 
   private static _config: typeof LoggedEnvironment = LoggedEnvironment;
+  private static _configRevision = 0;
+  private static _explicitConfigKeys = new Set<string>();
+  private static _configSnapshot?: LoggingConfigSnapshot;
+  private static _configSnapshotVersion = -1;
 
   private constructor() {}
 
@@ -888,23 +840,74 @@ export class Logging {
 
   /**
    * @description Updates the global logging configuration.
-   * @summary Allows updating the global logging configuration with new settings.
+   * @summary Applies each supplied entry to the live global configuration, records the key as explicitly configured so it is included in subsequent snapshots, and advances the internal configuration revision, which invalidates cached {@link LoggingConfigSnapshot} values and per-logger configuration snapshots on their next lookup.
    * @param {Partial<LoggingConfig>} config - The configuration options to apply.
    * @return {void}
    */
   static setConfig(config: Partial<LoggingConfig>): void {
     Object.entries(config).forEach(([k, v]) => {
+      this._explicitConfigKeys.add(k);
       (this._config as any)[k] = v as any;
     });
+    this._configRevision++;
   }
 
   /**
-   * @description Gets a copy of the current global logging configuration.
-   * @summary Returns a copy of the current global logging configuration.
-   * @return {LoggingConfig} A copy of the current configuration.
+   * @description Returns the monotonic revision token for the effective global logging configuration.
+   * @summary The token is the sum of the internal global configuration revision (incremented by {@link Logging.setConfig}) and the current environment revision from {@link getEnvironmentRevision}. Any change to logging configuration or the underlying environment changes the token, which invalidates cached {@link LoggingConfigSnapshot} values and per-logger configuration snapshots.
+   * @return {number} The current configuration revision token.
    */
-  static getConfig(): typeof LoggedEnvironment {
+  static getConfigVersion(): number {
+    return this._configRevision + getEnvironmentRevision();
+  }
+
+  /**
+   * @description Returns the live internal global logging environment reference.
+   * @summary Exposes the underlying {@link LoggedEnvironment} instance used by the logging engine for internal hot paths such as root-context resolution. This is the live object, not a snapshot: callers must treat it as read-only and must not mutate it, because changes made outside {@link Logging.setConfig} are not tracked as explicit configuration updates and may leave cached snapshots inconsistent. Use {@link Logging.getConfig} for the frozen public snapshot.
+   * @return {AccumulatedEnvironment<any>} The live internal configuration reference.
+   */
+  static getConfigRef(): typeof LoggedEnvironment {
     return this._config;
+  }
+
+  /**
+   * @description Builds or reuses the frozen global configuration snapshot for the current revision token.
+   * @summary Collects the union of default logging keys, the optional `app` key, explicitly set configuration keys, and keys present on the live configuration reference; copies their current values into a new object and freezes it. The snapshot is cached and reused while {@link Logging.getConfigVersion} is unchanged, and rebuilt when logging configuration or environment mutations advance the revision.
+   * @return {LoggingConfigSnapshot} The frozen configuration snapshot for the current revision.
+   */
+  private static resolveConfigSnapshot(): LoggingConfigSnapshot {
+    const version = this.getConfigVersion();
+    if (
+      this._configSnapshot &&
+      this._configSnapshotVersion === version
+    ) {
+      return this._configSnapshot;
+    }
+    const config = this.getConfigRef();
+    const keys = new Set<string>([
+      ...Object.keys(DefaultLoggingConfig),
+      "app",
+      ...this._explicitConfigKeys,
+      ...Object.keys(config),
+    ]);
+    const snapshot: Record<string, unknown> = {};
+    keys.forEach((key) => {
+      snapshot[key] = (config as Record<string, unknown>)[key];
+    });
+    this._configSnapshot = Object.freeze(
+      snapshot
+    ) as unknown as LoggingConfigSnapshot;
+    this._configSnapshotVersion = version;
+    return this._configSnapshot;
+  }
+
+  /**
+   * @description Gets a frozen snapshot of the current global logging configuration.
+   * @summary Returns a cached, frozen `LoggingConfigSnapshot` (a read-only `LoggingConfig` plus the optional `app` identifier) rather than the live {@link LoggedEnvironment} reference. The snapshot is reused while {@link Logging.getConfigVersion} is unchanged and rebuilt after {@link Logging.setConfig} or environment mutations advance the config/environment revision. Callers must not mutate the returned object; use {@link Logging.getConfigRef} only for internal read-only hot paths.
+   * @return {LoggingConfigSnapshot} A frozen snapshot of the current global configuration.
+   */
+  static getConfig(): LoggingConfigSnapshot {
+    return this.resolveConfigSnapshot();
   }
 
   /**
@@ -1089,20 +1092,20 @@ export class Logging {
 
   /**
    * @description Creates a logger for a specific reason or correlation context.
-   * @summary Utility to quickly create a logger labeled with a free-form reason and optional identifier so that ad-hoc operations can be traced without tying the logger to a class or method name.
+   * @summary Utility to quickly create a logger labeled with a free-form reason and optional identifier so that ad-hoc operations can be traced without tying the logger to a class or method name. The logger is derived from the global root logger via `for(reason)` and, when supplied, a chained `for(id)` call; it inherits the root logger's configuration and reads the current configuration snapshot at record-build time rather than overlaying the live global configuration, and never mutates the root logger.
    * @param {string} reason - A textual reason or context label for this logger instance.
    * @param {string} [id] - Optional identifier to help correlate related log entries.
-   * @return {Logger} A new logger instance labeled with the provided reason and id.
+   * @return {Logger} A new child logger labeled with the provided reason and id; the global root logger is unchanged.
    */
   static because(reason: string, id?: string): Logger {
     const root = this.ensureRoot();
-    let logger = (root.for as any)(reason, this._config);
-    if (id) logger = (logger.for as any)(id);
+    let logger = root.for(reason);
+    if (id) logger = logger.for(id);
     return logger;
   }
 
   private static baseContext(): string[] {
-    const app = this._config.app;
+    const app = this.getConfigRef().app;
     return typeof app === "string" && app.length ? [app] : [];
   }
 
@@ -1132,7 +1135,7 @@ export class Logging {
 
   /**
    * @description Applies theme styling to text.
-   * @summary Applies styling (colors, formatting) to text based on the theme configuration.
+   * @summary Applies styling (colors, formatting) to text based on the theme configuration. Styling is gated by the `style` flag read from the frozen global configuration snapshot returned by {@link Logging.getConfig}, so it follows the current cached snapshot rather than a live configuration reference.
    * @param {string} text - The text to style.
    * @param type - The type of element to style (e.g., "class", "message", "logLevel").
    * @param {LogLevel} loggerLevel - The log level to use for styling.
@@ -1169,7 +1172,7 @@ export class Logging {
     loggerLevel: LogLevel | undefined,
     template: Theme = DefaultTheme
   ) {
-    if (!this._config.style) return text;
+    if (!this.getConfig().style) return text;
     function apply(
       txt: string,
       option: keyof ThemeOption,

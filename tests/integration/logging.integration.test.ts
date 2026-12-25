@@ -182,14 +182,14 @@ describe("Logging core (integration)", () => {
   });
 });
 
-// Additional targeted tests to increase coverage for proxy overrides, unsupported formats, and theme branches
-it("proxy config override via property access on child.config", () => {
+// Additional targeted tests to increase coverage for config overrides, unsupported formats, and theme branches
+it("config overrides resolve through the supported method form on child loggers", () => {
   const base = new MiniLogger("PC");
   const child = base.for("m", { level: LogLevel.error, verbose: 9 });
-  const lvl = (child as any).config["level"];
-  const vb = (child as any).config["verbose"];
-  expect(lvl).toBe(LogLevel.error);
-  expect(vb).toBe(9);
+  expect((child as any).config("level")).toBe(LogLevel.error);
+  expect((child as any).config("verbose")).toBe(9);
+  expect((base as any).config("level")).toBe(Logging.getConfig().level);
+  expect((base as any).config("verbose")).toBe(Logging.getConfig().verbose);
 });
 
 it("throws on unsupported logging format in createLog", () => {

@@ -93,10 +93,10 @@ export type LoggingContext = string | Class<any> | AnyFunction;
  */
 export interface Impersonatable<THIS, ARGS extends any[] = any[]> {
   /**
-   * @description Produce a copy of the current instance with altered context.
-   * @summary Called by logging utilities to derive child objects with supplemental configuration and context metadata.
+   * @description Produce a lightweight child copy of the current instance with altered context without mutating the receiver.
+   * @summary Called by logging utilities to derive child objects with supplemental configuration and context metadata. Implementations return a new child view (for example via `Object.create` and own-field copy in `MiniLogger.createChild`) that preserves the concrete logger subclass and leaves the receiver and its parent/sibling configuration objects untouched.
    * @param {ARGS} args - Arguments forwarded to the impersonation strategy.
-   * @return {THIS} Derived instance using the provided arguments.
+   * @return {THIS} Derived child instance using the provided arguments; the receiver is unchanged.
    */
   for(...args: ARGS): THIS;
 }
@@ -226,12 +226,12 @@ export interface Logger
   warn(msg: StringLike, meta?: LogMeta): void;
 
   /**
-   * @description Creates a new logger for a specific method or context.
-   * @summary Produces a scoped logger that formats entries using the derived context and overrides supplied configuration.
-   * @param {any} method - Method name, callback, constructor, or partial configuration used to seed the child logger.
-   * @param {Partial<LoggingConfig>} [config] - Optional configuration overrides for the child logger.
+   * @description Creates a lightweight child logger for a specific method, context, or configuration overlay.
+   * @summary Produces a non-mutating child view whose context extends the receiver's context and whose configuration is the parent configuration with the supplied overlay merged into a new object. The receiver's context and configuration are left unchanged, and implementations preserve the concrete logger subclass.
+   * @param {any} method - Method name, callback, constructor, instance, or partial configuration used to seed the child logger.
+   * @param {Partial<LoggingConfig>} [config] - Optional configuration overrides merged into a new child configuration object.
    * @param {...any[]} args - Extra arguments forwarded to factory implementations.
-   * @return {Logger} Logger instance tailored to the supplied context.
+   * @return {this} A new child logger with the extended context and merged configuration; the receiver is unchanged.
    */
   for(config: Partial<LoggingConfig>): this;
   for(
@@ -249,15 +249,15 @@ export interface Logger
   ): this;
 
   /**
-   * @description Clears any contextual overrides applied via {@link Logger.for}.
-   * @summary Resets temporary context/configuration so ensuing chains start from the base logger while preserving the concrete instance type.
-   * @return {this} The same logger instance to continue chaining.
+   * @description Clears any contextual overrides applied via {@link Logger.for} without mutating the receiver.
+   * @summary Returns a reset child view whose context is restored to the logger's base/root context while its configuration overrides are preserved. The receiver's own context is left unchanged, so callers must use the returned logger for the reset context.
+   * @return {this} A reset child logger preserving the concrete instance type and configuration overrides; the receiver is unchanged.
    */
   clear(): this;
 
   /**
    * @description Updates the logger configuration.
-   * @summary Merges the given options into the logger's existing configuration.
+   * @summary Merges the given options into a new configuration object local to this logger instance. The receiver's parent and sibling loggers are never mutated, and any cached configuration snapshot on this logger is invalidated.
    * @param {Partial<LoggingConfig>} config - Configuration overrides to apply.
    * @return {void}
    */
@@ -337,6 +337,14 @@ export type LoggingConfig<TRANSPORT = object> = {
    */
   pinoOptions?: Record<string, unknown>;
 };
+
+/**
+ * @description A frozen snapshot of the effective global logging configuration.
+ * @summary Read-only view returned by {@link Logging.getConfig}. It carries every resolved {@link LoggingConfig} field plus the optional application identifier (`app`). The object is frozen and cached per configuration revision, so callers must not mutate it; changing the global configuration or the underlying environment produces a new snapshot on the next lookup.
+ * @typedef {Readonly<LoggingConfig & { app?: string }>} LoggingConfigSnapshot
+ * @memberOf module:Logging
+ */
+export type LoggingConfigSnapshot = Readonly<LoggingConfig & { app?: string }>;
 
 /**
  * @description A factory signature for creating logger instances.

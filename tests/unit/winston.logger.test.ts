@@ -123,6 +123,40 @@ describe("WinstonLogger (unit)", () => {
     expect(WinstonFactory("Ctx")).toBeInstanceOf(WinstonLogger);
   });
 
+  it("keeps for/clear non-mutating with subclass identity, context, and conf", () => {
+    const logger = new WinstonLogger("Ctx", { verbose: 1 });
+    const scoped = logger.for("Child", {
+      verbose: 4,
+      level: LogLevel.error,
+    });
+    expect(scoped).toBeInstanceOf(WinstonLogger);
+    expect(scoped).not.toBe(logger);
+    expect((logger as any).context).toEqual(["Ctx"]);
+    expect((logger as any).config("verbose")).toBe(1);
+    expect((scoped as any).context).toEqual(["Ctx", "Child"]);
+    expect((scoped as any).config("verbose")).toBe(4);
+    expect((scoped as any).config("level")).toBe(LogLevel.error);
+
+    const cleared = scoped.clear();
+    expect(cleared).toBeInstanceOf(WinstonLogger);
+    expect(cleared).not.toBe(scoped);
+    expect((scoped as any).context).toEqual(["Ctx", "Child"]);
+    expect((scoped as any).config("verbose")).toBe(4);
+    expect((cleared as any).context).toEqual(["Ctx"]);
+    expect((cleared as any).config("verbose")).toBe(4);
+    expect((cleared as any).config("level")).toBe(LogLevel.error);
+
+    const sibling = logger.for("Sibling");
+    expect((sibling as any).context).toEqual(["Ctx", "Sibling"]);
+    expect((sibling as any).config("verbose")).toBe(1);
+    expect((sibling as any).config("level")).toBe(Logging.getConfig().level);
+
+    scoped.setConfig({ verbose: 8 });
+    expect((scoped as any).config("verbose")).toBe(8);
+    expect((logger as any).config("verbose")).toBe(1);
+    expect((sibling as any).config("verbose")).toBe(1);
+  });
+
   it("appends metadata to log entries when configured", () => {
     const payload = { traceId: "meta" };
     Logging.setConfig({

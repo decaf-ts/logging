@@ -285,23 +285,26 @@ describe("MiniLogger", () => {
   });
 
   describe("clear", () => {
-    it("resets proxy context but preserves config overrides", () => {
+    it("returns a reset child without mutating the original context", () => {
       const child = logger.for("method", { level: LogLevel.debug });
       expect((child as any).context).toEqual(["TestContext", "method"]);
       expect((child as any).config("level")).toBe(LogLevel.debug);
 
       const cleared = child.clear();
 
-      expect(cleared).toBe(child);
+      expect(cleared).not.toBe(child);
+      expect(cleared).toBeInstanceOf(MiniLogger);
+      expect((child as any).context).toEqual(["TestContext", "method"]);
       expect((cleared as any).context).toEqual(["TestContext"]);
       expect((cleared as any).config("level")).toBe(LogLevel.debug);
     });
 
-    it("resets the base context on the root instance", () => {
+    it("resets to the base context on a new child without mutating the receiver", () => {
       (logger as any).context = ["TestContext", "temp"];
       const cleared = logger.clear();
-      expect(cleared).toBe(logger);
-      expect((logger as any).context).toEqual(["TestContext"]);
+      expect(cleared).not.toBe(logger);
+      expect((logger as any).context).toEqual(["TestContext", "temp"]);
+      expect((cleared as any).context).toEqual(["TestContext"]);
     });
 
     it("preserves subclass instances when chaining", () => {
@@ -318,8 +321,12 @@ describe("MiniLogger", () => {
       expect(scoped.custom()).toBe("ok");
       expect((scoped as any).context).toEqual(["Custom", "Child"]);
 
+      expect((scoped as any).context).toEqual(["Custom", "Child"]);
       const cleared = scoped.clear();
-      expect(cleared).toBe(scoped);
+      expect(cleared).not.toBe(scoped);
+      expect(cleared).toBeInstanceOf(CustomLogger);
+      expect(cleared.custom()).toBe("ok");
+      expect((scoped as any).context).toEqual(["Custom", "Child"]);
       expect((cleared as any).context).toEqual(["Custom"]);
 
       const next = cleared.for("Next");
@@ -375,11 +382,15 @@ describe("MiniLogger", () => {
       const child = logger.for("Child");
       expect((child as any).context).toEqual(["SeedApp", "Root", "Child"]);
 
-      child.clear();
-      expect((child as any).context).toEqual(["SeedApp"]);
+      const clearedChild = child.clear();
+      expect(clearedChild).not.toBe(child);
+      expect((child as any).context).toEqual(["SeedApp", "Root", "Child"]);
+      expect((clearedChild as any).context).toEqual(["SeedApp"]);
 
-      logger.clear();
-      expect((logger as any).context).toEqual(["SeedApp"]);
+      const clearedRoot = logger.clear();
+      expect(clearedRoot).not.toBe(logger);
+      expect((logger as any).context).toEqual(["SeedApp", "Root"]);
+      expect((clearedRoot as any).context).toEqual(["SeedApp"]);
     });
   });
 
