@@ -1,7 +1,5 @@
 /**
- * @module Winston
- * @description This module provides an adapter for the Winston logger.
- * @summary This module exports the {@link WinstonLogger} class.
- * @memberOf module:Logging
+ * @description Winston adapter entry point.
+ * @summary Exposes the {@link WinstonLogger} implementation and {@link WinstonFactory} for the `@decaf-ts/logging/winston` subpath export.
  */
 export * from "./winston";

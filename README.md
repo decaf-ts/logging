@@ -46,7 +46,7 @@ Decaf’s logging toolkit keeps one fast MiniLogger at the core while exposing a
 
 Documentation available [here](https://decaf-ts.github.io/logging/)
 
-Minimal size: 8.6 KB kb gzipped
+Minimal size: 106.1 KB kb gzipped
 
 
 # Logging Library — Detailed Description
@@ -64,25 +64,35 @@ It also offers:
 Core files and their roles
 - src/types.ts: Type definitions and contracts
   - Logger: the runtime contract with methods silly, verbose, info, debug, error, for, setConfig.
-  - LoggingConfig: runtime configuration for filtering, formatting, and styling, including the `pinoOptions` passthrough for native Pino driver options.
+  - LoggingConfig: runtime configuration for filtering, redaction (`redaction`), formatting, and styling, including the `pinoOptions` passthrough for native Pino driver options and `transports` for record-aware/string transports.
   - LogRecord: the normalized, internal structured form of a single log entry that every renderer and adapter emits from.
+  - LogRecordTransport / LogStringTransport / LogTransport: transport contracts — record-aware `log(record)` transports and string-only `write(chunk)` transports, with optional `id`, `flush()` and `close()` hooks.
+  - LoggingFilter: filter contract with `filter(config, message, context)` and optional `filterMeta(config, meta, context)` for structured metadata.
+  - LogRedactionConfig: built-in redaction settings (`enabled`, `replacement`, `keys`, `patterns`).
   - LoggerFactory: factory signature returning a Logger for a given context and optional config.
   - Theme/ThemeOption/ThemeOptionByLogLevel: shape of color and style configuration, optionally varying by LogLevel.
-  - Additional helpers: StringLike, AnyFunction, Class, LoggingContext.
+  - Additional helpers: StringLike, LogMeta, AnyFunction, Class, LoggingContext.
 
 - src/constants.ts: Defaults and enums
   - LogLevel: benchmark | fatal | critical | error | warn | info | verbose | debug | trace | silly (string values), plus NumericLogLevels for filtering (ordered from most to least severe).
   - LoggingMode: RAW | JSON. RAW keeps human-readable rendered lines; JSON produces native structured records through the built-in Pino and Winston adapters.
   - DefaultTheme: sensible default colors/styles per component and per log level.
-  - DefaultLoggingConfig: default global configuration (info level, no styling, timestamp on, etc.).
+  - DefaultLoggingConfig: default global configuration (info level, no styling, timestamp on, `filters: undefined`, redaction enabled, etc.).
+  - DefaultRedactionReplacement / DefaultRedactionKeys / DefaultRedactionPatterns / DefaultRedactionConfig: defaults for the built-in `RedactingFilter` (`[REDACTED]`, normalized equality + prefix/suffix sensitive field names including `pass`/`pwd`/`jwt`/`session`/`sessionId`/`idToken`, JWT-shape and quoted/prefixed secret-assignment patterns with Sentry-default parity, and `{ enabled: true, replacement: "[REDACTED]" }`).
+
+- src/filters/RedactingFilter.ts: Built-in redaction filter
+  - RedactingFilter: implements both `filter` and `filterMeta` to redact configured/default patterns in messages and nested string metadata values and to replace sensitive metadata keys wholesale. Key matching normalizes names (lowercase, non-alphanumeric stripped) and matches by equality plus prefix/suffix variants for configured keys with a normalized length of at least four (for example `clientSecret`, `PASSWORD_HASH`, `userPassword`, `x-api-key`) while preserving fields such as `X_Custom` and `userId`. Honors `redaction.enabled`, `replacement`, `keys` and `patterns`; skips invalid patterns; handles unreadable/proxy fields fail-closed; never throws into the pipeline.
+  - sanitizeMeta: defensive, iterative deep clone used before metadata filtering — strips unsafe `__proto__`/`toJSON` keys, defines properties safely as own properties, preserves shared references as shared clones, converts `BigInt` to strings, drops functions/symbols, normalizes opaque values (`Date`/`RegExp` to strings, `Error` to a safe plain object with `name`/`message`/optional `stack`/`code`, `ArrayBuffer`/buffer views/`Map`/`Set` to `[ArrayBuffer …]`/`[ArrayBufferView …]`/`[Map size=N]`/`[Set size=N]` placeholders), replaces cycles with `[Circular]`, depth beyond 1000 with `[MaxDepth]`, and fails closed for unreadable getters (per-field `[Unreadable]`) and proxy roots (`{ unreadable: "[Unreadable]" }`), without mutating the input.
 
 - src/logging.ts: Implementations and static facade
   - MiniLogger: A small, dependency-light logger that:
     - Builds a single normalized `LogRecord` (level, context, message, meta, error, timestamp, action, config) and renders it once, so the console, Pino and Winston backends share the same fields instead of re-deriving them from a formatted string.
+    - Applies the effective filter chain to both the message (including error message/stack text) and structured metadata; metadata is defensively cloned/normalized first (strip `__proto__`/`toJSON`, normalize non-JSON/opaque values, fail-closed on unreadable fields). When `filters` is omitted, installs the default `RedactingFilter` unless `redaction.enabled` is `false` (explicit `filters` arrays, including `[]`, replace the default chain).
     - Generates formatted log strings (timestamp, log level, context, correlation id, message, stack) according to config.
     - Supports child loggers via .for(method|config) with a Proxy to overlay per-child config and extend the context (class.method).
     - Emits to the console method matching the level (`console.log` for benchmark/info/verbose, `console.warn` for warn, `console.error` for error/critical/fatal, `console.debug` for debug/silly, `console.trace` for trace), and exposes a level-less `action(action, code?, meta?)` channel that always prints. Verbosity controls `.silly` and `.verbose` output (gated by `config.verbose`).
     - Supports custom rendered fields via `Logging.register(descriptor)` / `Logging.unregister(key)`; descriptors provide `key`, `render`, optional `shouldInclude` and `style`.
+    - Dispatches each record to configured transports: `resolveTransportList` deduplicates by object identity and non-empty string `id`, record-aware transports receive `log(record)` (including the live `Error` instance) while string-only transports receive the rendered line, transport property probes (`log`/`write`/`flush`/`close`/`id`) are guarded against throwing getters, broken transports are isolated, and optional `flush()`/`close()` lifecycle hooks are supported.
   - Logging: The static entry point that:
     - Holds global configuration (Logging.getConfig(), Logging.setConfig()).
     - Creates loggers for arbitrary contexts (Logging.for(object|class|function|string, config?)).
@@ -100,12 +110,12 @@ Core files and their roles
   - LoggedClass exposes a protected this.log getter returning a context-aware Logger built via Logging.for(this), simplifying logging inside class methods.
 
 - src/pino/pino.ts: Optional Pino adapter
-  - PinoLogger: extends MiniLogger and delegates emission to Pino, with native error serialization, native child bindings, options passthrough and flush support.
+  - PinoLogger: extends MiniLogger and delegates emission to Pino, with redacted native error serialization, filtered native child bindings (bindings pass through the effective metadata filter chain before reaching Pino; `nextContext` is derived from the already-filtered `context`/`name` bindings so secret-bearing values are redacted in both the decaf context and raw native output; the `context` binding is stripped in JSON mode after `nextContext` derivation), options passthrough and flush/close support. Native serialized `err`/stack use a redacted copy (including `Error.name` and `errorName`) while record-aware transports still receive the live `Error` (with its original name) on `LogRecord.error`. Record-aware transports are dispatched alongside native Pino output and excluded from Pino destination streams; string-only transports are deduplicated and wired as destination streams (or combined through `multistream`, whose installed aggregating `flush(cb)` flushes every underlying destination, waits for all, and propagates the first error). `flush` supports callback- and Promise-style driver flush and propagates driver errors; `flush`/`close` run record-aware transport hooks alongside the Pino driver lifecycle, and both the driver `close` getter lookup and invocation are guarded so throwing getters or close calls are isolated. Native destination streams are wrapped by a guarded proxy: synchronous throws from a native destination `write` are caught and never escape into application code, a reentrancy guard suppresses recursive or duplicate writes, existing stream `'error'` listeners are notified safely, and the throwing destination stays subscribed so later writes are not blocked.
   - PinoFactory: a LoggerFactory you can install with Logging.setFactory(PinoFactory) to globally route logs through Pino; a pre-built Pino instance can be supplied as the factory's third argument.
   - `PinoLogger.log(message, context)` also accepts the NestJS `LoggerService` call shape, so Nest applications never lose the message (see also `@decaf-ts/integrations/nest/pino` for `NestLoggerAdapter`/`toNestLoggerService`).
 
 - src/winston/winston.ts: Optional Winston adapter
-  - WinstonLogger: extends MiniLogger but delegates emission to a configured Winston instance, with native error/stack handling and flush/close support.
+  - WinstonLogger: extends MiniLogger but delegates emission to a configured Winston instance, with redacted native error/stack handling, filtered child bindings (passed through the effective metadata filter chain as `safeBindings` before `winston.child`; `nextContext` is derived from the filtered `context`/`name` bindings so secret-bearing values are redacted in both the decaf context and the forwarded native bindings), and flush/close support. Native serialized `err`/stack use a redacted copy (including `Error.name` and `errorName`) while record-aware transports still receive the live `Error` (with its original name) on `LogRecord.error`. Record-aware transports are excluded from the Winston transport list and dispatched alongside native emission; remaining non-record-aware transports are deduplicated and pre-validated, dropping malformed/proxy entries (throwing `log`/`write` getters, a defined non-callable `log`, and entries with no callable `log` or `write`) while retaining healthy `{ log() }` and `{ write }` stream-style transports (defaulting to a Console transport). Retained native transports are wrapped by a guard: synchronous throws from native `log`/`write` are caught and never escape into application code, callback completion settles at most once, reentrant writes are suppressed to prevent recursion or duplicate emission, existing `'error'` listeners are notified safely without recursive error emission, and the throwing transport stays subscribed so later writes are not blocked. `flush` supports callback- and Promise-style driver flush and propagates driver errors; `flush`/`close` run record-aware transport hooks alongside the Winston driver lifecycle, and driver `close` getter lookups and calls are guarded and isolated.
   - WinstonFactory: a LoggerFactory you can install with Logging.setFactory(WinstonFactory) to globally route logs through Winston; a pre-built Winston instance can be supplied as the factory's third argument.
 
 - `@decaf-ts/integrations/nest/pino` (NestJS bridge): `NestLoggerAdapter` / `toNestLoggerService` wrap a decaf Logger as a Nest `LoggerService`, mapping `log/error/warn/debug/verbose/fatal` and resolving the trailing string as context.
@@ -127,18 +137,20 @@ Key behaviors
 - Structured (JSON) mode: `format: LoggingMode.JSON` makes the built-in Pino and Winston adapters emit native structured records (message, level, context, meta, correlationId, err/stack, action/actionCode). The message is encoded exactly once as a string, not embedded JSON.
 - Pino default output is valid JSON: the Pino adapter now lets Pino own the `time` field (a `"time":"<ISO-8601>"` fragment) and suppresses the decaf timestamp in the rendered line, so default Pino output parses as one JSON object with exactly one `time` key. Raw mode keeps the legacy rendered `msg`, with the decaf timestamp suppressed so Pino supplies `time`.
 - Pino options passthrough: `pinoOptions` forwards native Pino options (`redact`, `serializers`, `formatters`, `hooks`, `base`, `mixin`, `transport`, ...). Adapter-owned keys (`level`, `name`, `customLevels`, `useOnlyCustomLevels`, `timestamp`) remain under library control.
-- Security scope (current behavior, pinned by the `security-characterization` suite; not a fix): Pino `pinoOptions.redact` redacts structured fields only, so the rendered `msg` may still contain plaintext (SEC-LOG-1); `filters` sanitize the rendered `msg` only, not structured `meta` (SEC-LOG-2).
-- Winston has no built-in redaction hook: unlike Pino, the Winston adapter exposes no `redact`/`serializers` passthrough, so both SEC-LOG-1 (rendered `msg` may contain plaintext) and SEC-LOG-2 (`filters` cover `msg`, not structured `meta`) apply to its JSON output; callers must redact before passing `meta` or the message, or configure redaction on the Winston `format`/transport side.
-- Caller metadata is sanitized in structured mode (SEC-LOG-4 / SEC-LOG-5 fixes): reserved envelope keys (`level`, `time`, `timestamp`, `pid`, `hostname`, `name`, `msg`, `message`, `err`, `stack`, `errorCode`, `errorName`, `action`, `actionCode`, `context`, `correlationId`) are dropped from caller `meta` and never re-homed, so decaf-generated values stay authoritative; non-reserved meta is preserved. Circular or very deeply nested `meta` no longer throws in JSON mode (Winston bounds depth with `format.json({ maximumDepth: 1000 })`).
-- Backend parity: in JSON mode Pino and Winston both emit a single top-level `context` key; Pino owns `time` (exactly one `time` when `timestamp: true`, none when false) while Winston honors `timestamp: false`, and raw Pino mode keeps the native child `context` binding.
+- Redaction (updated SEC-LOG-2 behavior): `MiniLogger` installs a default `RedactingFilter` when `filters` is omitted and `redaction.enabled` is not `false`. Messages and structured `meta` are both filtered — sensitive metadata keys and matching string values/message text are replaced with `[REDACTED]` by default — and console raw/JSON, Pino, and Winston all consume the filtered record. The default key set covers password/passphrase variants (`password`, `passwd`, `pass`, `passphrase`, `pwd`), password hashes, secret keys/client secrets, tokens including `jwt`, `session`, `sessionId`, `idToken`, `accessToken`, `refreshToken`, `authToken`, `sessionToken`, API keys, private keys, authorization/proxy-authorization and cookie/set-cookie headers, and credential(s), maintaining parity with the Sentry default sensitive keys (SAA-6219); names are normalized and matched by equality plus prefix/suffix variants for keys of normalized length at least four, while non-sensitive fields such as `X_Custom` and `userId` are preserved. Default patterns mask `Bearer`/`Basic`/`Token` credentials, JWT-shaped (`eyJ...` three-segment) tokens, authorization/cookie headers, and secret assignments including quoted JSON keys/values (`"password":"secret"`) and prefixed env/header names (`DB_PASSWORD=...`, `my_access_token=...`) in messages and nested string meta values, maintaining parity with the Sentry default patterns (SAA-6219). Tune via `LoggingConfig.redaction` (`enabled`, `replacement`, `keys`, `patterns`); opt out via `redaction.enabled: false` or an explicit `filters` array (`[]` or custom filters replace the default chain). `pinoOptions.redact` remains a Pino-native layer for fields Pino itself serializes and does not rewrite the rendered `msg` string, but the decaf default filter redacts messages and metadata before emission.
+- Winston redaction: the Winston adapter has no `pinoOptions`-style `redact`/`serializers` passthrough, but it consumes the same filtered record; the default `RedactingFilter` and any custom filters implementing `filterMeta` redact messages and structured `meta` before Winston emission. Child bindings are filtered through the same metadata chain (including the `context`/`name` values used to derive the decaf child context), and native error `err`/`stack` serialization (including `Error.name`/`errorName`) uses a redacted copy while record-aware transports receive the live `Error` with its original name. Backend-specific needs can still be configured on the Winston `format`/transport side.
+- Caller metadata is sanitized in structured mode (SEC-LOG-4 / SEC-LOG-5 fixes): reserved envelope keys (`level`, `time`, `timestamp`, `pid`, `hostname`, `name`, `msg`, `message`, `err`, `stack`, `errorCode`, `errorName`, `action`, `actionCode`, `context`, `correlationId`) are dropped from caller `meta` and never re-homed, so decaf-generated values stay authoritative; `__proto__` and `toJSON` are also stripped and properties are defined safely as own properties. Metadata is defensively cloned and normalized before filtering: cycles become `[Circular]`, depth beyond 1000 `[MaxDepth]`, `BigInt` becomes a string, functions/symbols are dropped, opaque objects (`Date`, `RegExp`, `Error`, `Map`, `Set`, `ArrayBuffer`, buffer views) become safe redacted/placeholder representations, and unreadable getters/proxy roots fail closed (`[Unreadable]`/`{ unreadable }`). Circular or very deeply nested `meta` no longer throws in JSON mode (Winston bounds depth with `format.json({ maximumDepth: 1000 })`).
+- Backend parity: in JSON mode Pino and Winston both emit a single top-level `context` key; Pino owns `time` (exactly one `time` when `timestamp: true`, none when false) while Winston honors `timestamp: false`, and raw Pino mode keeps the native child `context` binding. Pino and Winston child bindings are passed through the effective metadata filter chain before `nextContext` is derived, so secret-bearing `context`/`name` bindings are redacted in both the decaf context stack and raw/native output; both adapters serialize native errors from a redacted copy (filtering name, message, stack and extra own properties while the derived `errorName` is filtered) while preserving the live `Error` (with its original name) on `LogRecord.error` for record-aware transports.
+- Transports: `LogRecordTransport` receives the filtered `LogRecord` through `log(record)` (including the live `Error` instance) and `LogStringTransport` keeps `{ write(chunk) }` compatibility; `resolveTransportList` deduplicates by object identity and non-empty string `id`; transport property probes (`log`/`write`/`flush`/`close`/`id`) are guarded against throwing getters; broken transports are isolated; `flush()`/`close()` invoke optional hooks with isolated transport failures (Pino/Winston flush supports callback-style driver flush and propagates driver errors; Pino's `multistream` uses an aggregating flush that flushes all destinations, waits for all, and propagates the first error; both adapters guard driver `close` getter lookups and calls); Pino and Winston dispatch record-aware transports alongside their native drivers and exclude them from their native transport lists. Native sinks are isolated too: a throwing native Pino destination `write` and a throwing Winston native transport `log`/`write` are caught so they never throw into the application, reentrancy guards prevent recursion/duplicate emission, existing `'error'` listeners are notified safely, and the throwing sink stays subscribed so later writes are not blocked; Winston validates remaining native entries by dropping malformed/proxy entries whose property probes throw or lack a callable handler.
 - Nest interoperability: a decaf Logger can back a Nest application through `NestLoggerAdapter`/`toNestLoggerService` (from `@decaf-ts/integrations/nest/pino`), and an existing Nest LoggerService can be passed through unchanged.
 
 Public API surface
-- Classes: MiniLogger, Logging, LoggedClass; PinoLogger and WinstonLogger (optional adapters); NestLoggerAdapter (from `@decaf-ts/integrations/nest/pino`).
+- Classes: MiniLogger, Logging, LoggedClass, RedactingFilter; PinoLogger and WinstonLogger (optional adapters); NestLoggerAdapter (from `@decaf-ts/integrations/nest/pino`).
+- Helper functions: sanitizeMeta, isLogRecordTransport, isLogStringTransport, resolveTransportList.
 - Factories: PinoFactory, WinstonFactory.
 - Decorators: log, debug, info, verbose, silly.
-- Enums/Consts: LogLevel, LoggingMode, NumericLogLevels, DefaultTheme, DefaultLoggingConfig.
-- Types: Logger, LogRecord, LoggingConfig, LoggerFactory, Theme, ThemeOption, ThemeOptionByLogLevel, LoggingContext.
+- Enums/Consts: LogLevel, LoggingMode, NumericLogLevels, DefaultTheme, DefaultLoggingConfig, DefaultRedactionReplacement, DefaultRedactionKeys, DefaultRedactionPatterns, DefaultRedactionConfig.
+- Types: Logger, LogRecord, LoggingConfig, LoggingFilter, LogRecordTransport, LogStringTransport, LogTransport, LogRedactionConfig, LoggerFactory, Theme, ThemeOption, ThemeOptionByLogLevel, LoggingContext, LogMeta.
 
 Intended usage
 - Use Logging.setConfig() at application startup to set level/style/timestamps.
@@ -182,7 +194,7 @@ childLogger.info('This is a message from the child logger');
 
 ## Filters
 
-Filters allow you to process log messages before they are written. You can use them to filter out sensitive information.
+Filters allow you to process log messages and structured metadata before they are written. You can use them to filter out sensitive information.
 
 ```typescript
 import { Logging, PatternFilter } from '@decaf-ts/logging';
@@ -198,13 +210,93 @@ logger.info('User logged in with password: mysecretpassword');
 // Output will be: User logged in with password: ********
 ```
 
-> **Security scope (SEC-LOG-2, current behavior):** filters sanitize the rendered message (`msg`) only. Structured metadata passed as `meta` is **not** filtered, so a secret placed in `meta` is emitted verbatim. This holds on every backend, including Pino and Winston JSON output. Keep secrets out of `meta`, or scrub them before logging. This limitation is pinned by the `security-characterization` integration suite and is documented current behavior, not a fix.
+### Default redaction (updated SEC-LOG-2 behavior)
+
+`MiniLogger` installs a default `RedactingFilter` whenever `filters` is omitted (`undefined`) and `redaction.enabled` is not `false`. Message text **and** structured `meta` are filtered: sensitive metadata keys are replaced, nested string metadata values and messages are scrubbed against configured patterns, and the resulting filtered record is what console raw/JSON output, Pino and Winston emit. The default replacement is `[REDACTED]`.
+
+Defaults are exported from the package:
+
+- `DefaultRedactionReplacement` — `[REDACTED]`.
+- `DefaultRedactionKeys` — `password`, `passwd`, `pass`, `passphrase`, `passwordHash`, `secret`, `secretKey`, `clientSecret`, `token`, `jwt`, `pwd`, `session`, `sessionId`, `accessToken`, `refreshToken`, `idToken`, `authToken`, `sessionToken`, `apiKey`, `x-api-key`, `privateKey`, `authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `credential`, `credentials`. The list maintains exact parity with the Sentry integration's default sensitive keys (SAA-6219). Keys and field names are normalized (lowercased, non-alphanumeric removed) and matched on equality; configured keys with a normalized length of at least four also match field names that start with or end with them, so variants like `clientSecret`, `PASSWORD_HASH`, `userPassword` and `x-api-key` are redacted while `X_Custom` and `userId` are preserved.
+- `DefaultRedactionPatterns` — regex source strings for `Bearer`/`Basic`/`Token` credentials, JWT-shaped tokens (`eyJ...` with three dot-separated base64url segments), `authorization`/`proxy-authorization`/`cookie`/`set-cookie` headers, and secret key/value assignments; they handle optionally quoted JSON keys/values (`"password":"secret"`) and prefixed env/header names (`DB_PASSWORD=...`, `my_access_token=...`), are applied to messages and nested string `meta` values, compiled with the `gi` flags, and invalid patterns are skipped. They maintain exact parity with the Sentry integration's default sensitive patterns (SAA-6219).
+- `DefaultRedactionConfig` — `{ enabled: true, replacement: "[REDACTED]" }`.
+
+Configure or opt out through `LoggingConfig.redaction` or `LoggingConfig.filters`:
+
+```typescript
+import { Logging, RedactingFilter } from '@decaf-ts/logging';
+
+// Tune the built-in redaction
+Logging.setConfig({
+  redaction: {
+    enabled: true,
+    replacement: '***',
+    keys: ['password', 'apiKey', 'sessionId'],
+    patterns: ['Bearer\\s+[^\\s,;]+'],
+  },
+});
+
+// Disable the default redaction filter
+Logging.setConfig({ redaction: { enabled: false } });
+
+// An explicit filters array replaces the default chain entirely. [] opts out;
+// include RedactingFilter yourself if custom filters should still redact.
+Logging.setConfig({ filters: [] });
+Logging.setConfig({ filters: [new RedactingFilter()] });
+```
+
+Custom filters that implement only `filter()` continue to transform messages (and the rendered metadata text in raw output), while structured metadata is only rewritten by filters that implement `filterMeta()`. `RedactingFilter` implements both. Before metadata filters run, `sanitizeMeta` defensively clones and normalizes metadata without mutating caller input: unsafe `__proto__`/`toJSON` keys are stripped, properties are defined safely as own properties, cycles become `[Circular]`, nesting deeper than 1000 levels becomes `[MaxDepth]`, `BigInt` becomes a string, functions/symbols are dropped, and opaque objects become safe placeholder representations (`Date` → ISO/string, `RegExp` → its string form, `Error` → plain object with `name`/`message`/optional `stack`/`code`, `ArrayBuffer` → `[ArrayBuffer N]`, buffer views → `[ArrayBufferView N]`, `Map`/`Set` → `[Map size=N]`/`[Set size=N]`). Unreadable getters and proxy roots fail closed (`[Unreadable]`/`{ unreadable: "[Unreadable]" }` under `sanitizeMeta`, or the configured replacement under `RedactingFilter.filterMeta`) instead of throwing or leaking data.
 
 ## Transports
 
-Transports are responsible for writing log messages to a destination. The library includes a default console transport, and you can create your own.
+Transports deliver emitted logs to a destination. A transport can be record-aware or string-only:
 
-*Note: The library currently focuses on filters and logger implementation, with transport-like functionality being a feature of the underlying adapters (Pino, Winston).*
+```typescript
+interface LogRecordTransport {
+  readonly id?: string;
+  log(record: LogRecord): void;
+  flush?(): void | Promise<void>;
+  close?(): void | Promise<void>;
+}
+
+interface LogStringTransport {
+  readonly id?: string;
+  write(chunk: string): void;
+  flush?(): void | Promise<void>;
+  close?(): void | Promise<void>;
+}
+```
+
+- **Record-aware (`LogRecordTransport`)**: receives the normalized `LogRecord` (filtered message, filtered `meta`, error details including the live `Error` on `record.error`, context, configuration snapshot) through `log(record)`. It is detected by `isLogRecordTransport` when `log` is callable and declares at most one argument. Optional non-empty string `id`, `flush()` and `close()` hooks are supported.
+- **String-only (`LogStringTransport`)**: legacy `{ write(chunk) }` sinks keep working. `isLogStringTransport` recognizes a non-record-aware object with a callable `write`. The core `MiniLogger` passes it the fully rendered line; the Pino adapter uses it as a destination stream.
+- **Deduplication**: `resolveTransportList` drops nullish/invalid entries and keeps only the first occurrence of a repeated object reference or of a non-empty string `id`, preserving first-seen order.
+- **Isolation**: a transport that throws from `log()`/`write()` or fails during `flush()`/`close()` is isolated so other transports and the native backend continue unaffected. Transport property probes (`log`/`write`/`flush`/`close`/`id`) are guarded against throwing getters, and re-entrant dispatch to the same transport object or id is guarded.
+- **Native sink isolation (SAA-6219)**: a throwing native Pino destination `write` and a throwing Winston native transport `log`/`write` are caught and isolated — they never throw into the application, reentrancy guards prevent recursion or duplicate emission, existing `'error'` listeners are notified safely, and the throwing destination or transport stays subscribed so later writes are not blocked. Pino wraps each destination stream in a guarded proxy; Winston wraps each retained native transport with an equivalent guard.
+- **Lifecycle**: `logger.flush()` invokes each transport's optional `flush()` hook and awaits Promise-like results; `logger.close()` starts each optional `close()` hook without blocking while handling settlement/rejections. Pino and Winston `flush`/`close` run record-aware transport hooks alongside their native driver's flush/close; their driver `flush` supports callback-style and Promise-style driver flushes and propagates driver errors, and both adapters guard driver `close` getter lookups and invocations so throwing getters or close calls are isolated. When Pino combines multiple string destinations with `multistream`, it installs an aggregating `flush(cb)` that flushes every underlying destination (callback or Promise style), waits for all of them, and propagates the first error.
+- **Pino/Winston dispatch-alongside-native**: both adapters dispatch record-aware transports for every record via `dispatchTransports(record, record.filteredMessage, true)` and exclude those transports from their native list. Pino wires string-only transports as destination streams (combining multiple streams with `multistream`, with the aggregating flush above); Winston deduplicates and pre-validates non-record-aware transports before passing them to `winston.createLogger`, retaining healthy `{ log() }` and `{ write }` stream-style entries and dropping malformed/proxy entries whose property probes throw or lack a callable handler (throwing `log`/`write` getters, a defined non-callable `log`, and entries with no callable `log` or `write`), defaulting to a Console transport when none are configured. Retained native transports are wrapped by the native-sink guard above, so a throwing `log`/`write` stays subscribed and later writes are not blocked.
+
+```typescript
+import { Logging, LogRecord } from '@decaf-ts/logging';
+
+const auditSink: LogRecord[] = [];
+const auditTransport = {
+  id: 'audit-sink',
+  log(record: LogRecord) {
+    // record.message is raw; record.filteredMessage and record.meta are filtered
+    auditSink.push(record);
+  },
+  async flush() {
+    // await buffered destination work here
+  },
+  close() {
+    auditSink.length = 0;
+  },
+};
+
+Logging.setConfig({
+  transports: [auditTransport],
+});
+```
 
 ## Optional peer dependencies
 
@@ -276,7 +368,7 @@ const logger = Logging.get();
 logger.info('User signed in', { userId: 'u1' });
 ```
 
-Structured records carry the message, level, context, metadata, `correlationId`, error fields (`err`/`stack`, `errorCode`, `errorName`) and action fields (`action`, `actionCode`) as native fields. The message is encoded once as a string, so consumers receive `msg: "hello"`, never an embedded JSON string. Child loggers write one top-level `context` key holding the fully joined context (for example `Ctx.method`); when a Pino child logger is used in JSON mode its native `context` binding is stripped so the field is not duplicated.
+Structured records carry the message, level, context, metadata, `correlationId`, error fields (`err`/`stack`, `errorCode`, `errorName`) and action fields (`action`, `actionCode`) as native fields. The message is encoded once as a string, so consumers receive `msg: "hello"`, never an embedded JSON string. Native error fields are serialized from a redacted copy (filtered `Error.name`, message, stack and extra own properties) and the derived `errorName` is passed through the filter chain too, while record-aware transports still receive the live `Error` with its original name on `record.error`. Child loggers write one top-level `context` key holding the fully joined context (for example `Ctx.method`); `child()` bindings on Pino and Winston are passed through the effective metadata filter chain before reaching the driver so auth headers/credentials in bindings are redacted, and the child `nextContext` is derived from those already-filtered `context`/`name` bindings so secret-bearing values are redacted in both the decaf context and raw/native output. When a Pino child logger is used in JSON mode its native `context` binding is stripped (after `nextContext` derivation) so the field is not duplicated.
 
 Both adapters honor the decaf timestamp contract in JSON mode: the native timestamp is installed only when `timestamp: true` (exactly one ISO timestamp) and omitted when `timestamp: false`. This applies to Winston as well as Pino.
 
@@ -296,11 +388,11 @@ Logging.setConfig({
 });
 ```
 
-> **Security scope (SEC-LOG-1, current behavior):** `pinoOptions.redact` redacts structured fields Pino serializes (for example `err.message`, `err.stack`, or top-level `meta` keys). It does **not** redact the rendered `msg` string, so a secret embedded in the message still appears in `msg`. Prefer keeping secrets in structured fields covered by `redact`, or redact before logging. This limitation is pinned by the `security-characterization` integration suite and is documented current behavior, not a fix.
+> **Redaction precedence (updated SEC-LOG-1 behavior):** `pinoOptions.redact` only redacts structured fields Pino itself serializes (for example `err.message`, `err.stack`, or top-level metadata keys) and does not rewrite the rendered `msg` string. The decaf filter pipeline runs before Pino emission, and by default the built-in `RedactingFilter` filters both the message and structured `meta` before the record reaches Pino (see the Filters section for defaults and `redaction` configuration). `child()` bindings are filtered through the same metadata chain before `nextContext` is derived, so secret-bearing `context`/`name` bindings are redacted in both the decaf context and raw native output, and native serialized error fields (including `Error.name`/`errorName`) use a redacted copy. Use `pinoOptions.redact` as an additional Pino-native layer for Pino-specific serialized paths, and tune `redaction` keys/patterns for application-wide coverage.
 
-> **Security scope — Winston (current behavior, no built-in redaction hook):** the Winston adapter has no `pinoOptions`-style `redact`/`serializers` passthrough, so it exposes no built-in hook for redacting structured fields. The documented limitations therefore apply to Winston JSON output exactly as they do to Pino: the rendered `msg` may still contain plaintext (SEC-LOG-1), and `filters` sanitize the rendered `msg` only, not structured `meta` (SEC-LOG-2). Configure field-level redaction on the Winston `format`/transport side, and redact sensitive values **before** they reach `meta` or the message. This is documented current behavior, not a fix.
+> **Security scope — Winston (updated):** the Winston adapter still has no `pinoOptions`-style `redact`/`serializers` passthrough, but it consumes the same filtered `LogRecord` as every other backend: by default `RedactingFilter` redacts both the message and structured `meta` before Winston emission, and custom filters implementing `filterMeta` participate as well. `child()` bindings are filtered through the same metadata chain before `nextContext` is derived, so secret-bearing `context`/`name` bindings are redacted in both the decaf context and forwarded native bindings, and native serialized `err`/`stack` plus `Error.name`/`errorName` use a redacted copy. Tune what is redacted through `LoggingConfig.redaction` (or a custom filter chain), configure Winston `format`/transport-side redaction for backend-specific needs, and remember that explicit `filters: []`/custom filter arrays replace the default redaction chain.
 
-> **Caller metadata is sanitized in structured mode (SEC-LOG-4 / SEC-LOG-5 fixes):** in JSON mode caller-supplied `meta` can no longer spoof or overwrite the log envelope. The reserved keys `level`, `time`, `timestamp`, `pid`, `hostname`, `name`, `msg`, `message`, `err`, `stack`, `errorCode`, `errorName`, `action`, `actionCode`, `context` and `correlationId` are **dropped from caller `meta`** — the decaf-generated envelope values stay authoritative and the reserved keys are not re-homed elsewhere in the record. Every non-reserved key is preserved unchanged. Circular or very deeply nested `meta` also no longer throws in JSON mode: the adapters hand the raw object to the backend instead of `JSON.stringify`-ing it themselves, and Winston bounds serialization depth with `format.json({ maximumDepth: 1000 })`.
+> **Caller metadata is sanitized in structured mode (SEC-LOG-4 / SEC-LOG-5 fixes):** in JSON mode caller-supplied `meta` can no longer spoof or overwrite the log envelope. The reserved keys `level`, `time`, `timestamp`, `pid`, `hostname`, `name`, `msg`, `message`, `err`, `stack`, `errorCode`, `errorName`, `action`, `actionCode`, `context` and `correlationId` are **dropped from caller `meta`** — the decaf-generated envelope values stay authoritative and the reserved keys are not re-homed elsewhere in the record. `__proto__` and `toJSON` are also stripped and properties are defined safely as own properties. Every non-reserved key is preserved (subject to the active filter chain, which by default redacts sensitive keys and values). Metadata is defensively cloned and normalized before filtering: cycles become `[Circular]`, depth beyond 1000 `[MaxDepth]`, `BigInt` becomes a string, functions/symbols are dropped, opaque objects (`Date`, `RegExp`, `Error`, `Map`, `Set`, `ArrayBuffer`, buffer views) become safe redacted/placeholder representations, and unreadable getters/proxy roots fail closed (`[Unreadable]`/`{ unreadable }`). Circular or very deeply nested `meta` also no longer throws in JSON mode: the adapters hand the object to the backend instead of `JSON.stringify`-ing it themselves, and Winston bounds serialization depth with `format.json({ maximumDepth: 1000 })`.
 
 #### Pino timestamp behavior
 
@@ -310,18 +402,19 @@ Pino owns its timestamp. The adapter configures Pino with a `"time":"<ISO-8601>"
 
 All three back ends implement the same `Logger` contract and emit from the same normalized `LogRecord`, so you can switch implementations without changing call sites:
 
-- **Default (`MiniLogger`)** writes human-readable lines to the console (`console.log`/`debug`/`error`) and adds no external runtime dependency beyond `styled-string-builder` when styling is enabled.
-- **Pino (`PinoFactory`)** produces native structured output and native child bindings; wire destinations through Pino's `transport` option or the adapter's `transports` destination streams.
-- **Winston (`WinstonFactory`)** produces native structured output through Winston transports; choose a backend-appropriate Winston transport (console, file, HTTP) for production.
+- **Default (`MiniLogger`)** writes human-readable lines to the console (`console.log`/`debug`/`error`) and dispatches to configured record-aware and string-only transports; it adds no external runtime dependency beyond `styled-string-builder` when styling is enabled.
+- **Pino (`PinoFactory`)** produces native structured output and native child bindings (binding values are filtered through the effective metadata filter chain before the child context is derived); wire destinations through Pino's `transport` option or the adapter's `transports` destination streams, and any record-aware `LogRecordTransport` in `transports` is additionally dispatched alongside Pino's native output (string-only transports are wired as destination streams and excluded from record dispatch; multiple streams are combined with `multistream` and an aggregating flush that flushes all destinations, waits for all, and propagates the first error). Destination streams are wrapped by a guarded proxy: a throwing native destination `write` is caught and never escapes into the application, reentrant writes are suppressed to prevent recursion/duplicate emission, existing stream `'error'` listeners are notified safely, and the destination stays subscribed for later writes.
+- **Winston (`WinstonFactory`)** produces native structured output through Winston transports with filtered child bindings; record-aware `LogRecordTransport` entries are excluded from the Winston transport list and dispatched alongside native emission, while non-record-aware transports are deduplicated and pre-validated (malformed/proxy entries with throwing `log`/`write` getters, a defined non-callable `log`, or no callable `log`/`write` are dropped, while healthy `{ log() }` and `{ write }` stream-style transports are retained) before being passed to Winston (defaulting to a Console transport when none are configured). Retained native transports are wrapped by a guard so a throwing `log`/`write` never throws into the application, callback completion settles at most once, reentrant writes are suppressed, existing `'error'` listeners are notified safely, and the throwing transport stays subscribed with later writes unblocked.
 
 Parity notes:
 
 - In JSON mode all three emit one JSON object per entry with a single top-level `context` key and the message encoded once, never as embedded JSON.
 - Pino owns `time`: with `timestamp: true` it supplies exactly one `time` field and the decaf timestamp is suppressed in the message; `timestamp: false` removes it. In raw mode Pino still keeps the native child `context` binding.
 - Winston JSON honors the decaf timestamp contract: `timestamp: false` yields no timestamp and `timestamp: true` yields exactly one ISO timestamp. In raw mode Winston renders the decaf timestamp into the message when configured.
-- Filters run on the rendered message on every back end; see the security-scope caveats above for what they do and do not cover.
+- Child bindings and errors: both adapters pass `child()` bindings through the effective metadata filter chain (auth headers/credentials redacted) and derive the child `nextContext` from those filtered `context`/`name` bindings, so secret-bearing context/name values are redacted in both the decaf context and raw/native output; both serialize native `err`/`stack` (including `Error.name`/`errorName`) through a redacted copy while preserving the live `Error` with its original name on `LogRecord.error` for record-aware transports. Pino/Winston `flush` supports callback-style driver flush and propagates driver errors (Pino's `multistream` flushes all destinations, waits for all, and propagates the first error); both adapters guard driver `close` getter lookups and calls so close errors are isolated. Native sinks are isolated too: a throwing native Pino destination `write` or Winston native transport `log`/`write` is caught, never throws into the application, suppresses recursion via a reentrancy guard, notifies existing `'error'` listeners safely, and stays subscribed so later writes are not blocked.
+- Filters run before emission on every back end; by default `RedactingFilter` sanitizes both the message and structured `meta`, so console raw/JSON, Pino and Winston all consume the filtered record. Custom filters only affect structured metadata if they implement `filterMeta`. See the Filters and redaction notes above for defaults and opt-out behavior.
 
-Prefer the native transport mechanism of the adapter you install (Pino `transport`/destination streams, or Winston transports) rather than expecting the core `MiniLogger` to manage destinations.
+Use the native transport mechanism of the adapter you install (Pino `transport`/destination streams, or Winston transports) for backend-native destinations, and use record-aware `LogRecordTransport` instances when the same destination hook should receive the normalized filtered record on any backend (including Pino/Winston alongside their native driver).
 
 ### NestJS integration
 
@@ -477,12 +570,54 @@ non-configurable.
   minimum severity that is emitted.
 - **Why is my `silly`/`verbose` message missing?** Both also honor
   `LoggingConfig.verbose`; pass a verbosity `<= config.verbose` (default `0`).
-- **Do filters sanitize metadata?** No. Filters transform only the rendered
-  message; pass secrets in neither `meta` nor the message, or redact before
-  logging. See the security-scope notes above.
+- **Do filters sanitize metadata?** Yes, when they implement `filterMeta`. The
+  built-in `RedactingFilter` — installed by default whenever `filters` is
+  omitted and `redaction.enabled` is not `false` — filters both message text and
+  structured `meta`; it redacts configured/default keys (normalized equality plus
+  prefix/suffix variants for keys of normalized length at least four) and pattern
+  matches across nested values, including quoted JSON keys/values and prefixed
+  env/header names. Custom filters that only implement `filter` transform
+  messages (and rendered metadata text) but not the structured metadata object.
+  Configure via `redaction`; opt out with `redaction.enabled: false` or an
+  explicit `filters` array (`[]` opts out completely).
+- **What happens to non-JSON or opaque `meta` values?** Metadata is defensively
+  cloned and normalized before filtering: `BigInt` becomes a string, functions
+  and symbols are dropped, `Date`/`RegExp` become strings, `Error` becomes a
+  plain object (`name`, `message`, optional `stack`/`code`), and
+  `ArrayBuffer`/buffer views/`Map`/`Set` become safe placeholders. `__proto__`
+  and `toJSON` are stripped, unreadable getters and proxy roots fail closed
+  (`[Unreadable]`/`{ unreadable }`), and the caller's input object is never
+  mutated.
+- **Are child bindings and error stacks redacted?** Yes. Pino and Winston
+  `child()` bindings run through the effective metadata filter chain before
+  reaching the driver, so authorization/cookie headers and credentials are
+  redacted, and the child `nextContext` is derived from the filtered
+  `context`/`name` bindings so secret-bearing values are redacted in the decaf
+  context and raw/native output too. Native serialized error name/message/stack
+  and extra own error properties are filtered through a redacted copy (the
+  derived `errorName` is filtered as well), while record-aware
+  `LogRecordTransport` consumers still receive the live `Error` instance with
+  its original name on `record.error`.
+- **How do Pino/Winston flush and close behave?** `flush()` starts record-aware
+  transport flush hooks concurrently with the native driver flush, supports both
+  callback-style and Promise-style driver flush, and propagates driver errors
+  through the callback or returned Promise while isolating individual transport
+  failures. Pino's `multistream` installs an aggregating flush that flushes every
+  underlying destination, waits for all of them, and propagates the first error.
+  `close()` starts transport close hooks; both Pino and Winston isolate driver
+  close errors (including a throwing close getter, since the lookup itself is
+  guarded as well as the call). Transport property probes
+  (`log`/`write`/`flush`/`close`/`id`) are guarded against throwing getters, and
+  Winston drops malformed/proxy native entries whose property probes throw or
+  lack a callable `log`/`write` before handing the rest to
+  `winston.createLogger`. Native sinks are isolated as well: a throwing native
+  Pino destination `write` or Winston native transport `log`/`write` is caught
+  and never throws into the application, a reentrancy guard prevents recursion
+  or duplicate emission, existing `'error'` listeners are notified safely, and
+  the throwing sink stays subscribed so later writes are not blocked.
 - **Why did a key in my `meta` disappear in JSON mode?** Reserved envelope keys
-  are stripped from caller metadata; use a non-reserved field name or a custom
-  log parameter.
+  (as well as `__proto__` and `toJSON`) are stripped from caller metadata; use a
+  non-reserved field name or a custom log parameter.
 - **Do I need to install Pino or Winston?** No, only for the adapter you import
   (`@decaf-ts/logging/pino` or `@decaf-ts/logging/winston`); both are optional
   peer dependencies and the default `MiniLogger` works without them.
@@ -495,7 +630,8 @@ non-configurable.
   registered keys.
 - **What is the default output?** `DefaultLoggingConfig` uses raw format,
   `LogLevel.info`, timestamp on (`HH:mm:ss.SSS`), style off, `meta: true`,
-  and pattern `"{level} [{timestamp}] {app} {context} {separator} {message} {stack}"`.
+  redaction enabled (`[REDACTED]` via the default `RedactingFilter`), and pattern
+  `"{level} [{timestamp}] {app} {context} {separator} {message} {stack}"`.
 - **Does `LoggedClass` expose `logCtx`?** No. `LoggedClass` only provides the
   protected `log` getter (`Logging.for(this)`). Service/repository classes that
   extend the core service classes use their `logCtx(...)` helper instead.

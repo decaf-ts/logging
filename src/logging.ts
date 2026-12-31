@@ -6,12 +6,15 @@ import {
   LoggingFilter,
   LogMeta,
   LogRecord,
+  LogRecordTransport,
+  LogStringTransport,
   StringLike,
   Theme,
   ThemeOption,
   ThemeOptionByLogLevel,
   Logger,
 } from "./types";
+import { RedactingFilter, sanitizeMeta } from "./filters/RedactingFilter";
 import { ColorizeOptions, style, StyledString } from "styled-string-builder";
 import {
   DefaultLoggingConfig,
@@ -29,7 +32,111 @@ import {
 import { getEnvironmentRevision, LoggedEnvironment } from "./environment";
 import { getObjectName, isClass, isFunction, isInstance } from "./utils";
 
+/**
+ * @description Symbol key marking the root context of a logger child chain.
+ * @summary Attached to each logger instance with a copy of its base context so
+ * child loggers created by `for`/`clear` can distinguish root context segments
+ * from per-call context extensions.
+ * @constant {symbol}
+ * @memberOf module:Logging
+ */
 export const ROOT_CONTEXT_SYMBOL = Symbol("MiniLoggerRootContext");
+
+const defaultRedactingFilter = new RedactingFilter();
+const activeTransportObjects = new WeakSet<object>();
+const activeTransportIds = new Set<string>();
+
+/**
+ * @description Determines whether a value is a record-aware transport.
+ * @summary Returns `true` for a non-null object or function exposing a callable `log` method that declares at most one argument. The arity check distinguishes the record transport contract `log(record)` from string-only `write(chunk)` transports and rejects functions that expect additional arguments. The `log` property probe is guarded so a throwing getter is treated as absent and returns `false`. This predicate is used by {@link MiniLogger.dispatchTransports} and by the Pino/Winston adapters to separate record-aware transports from native destination transports.
+ * @param {unknown} value - The candidate transport value to inspect.
+ * @returns {boolean} `true` when `value` structurally implements {@link LogRecordTransport}; otherwise `false`.
+ * @function isLogRecordTransport
+ * @example
+ * const recordTransport = { log(record) { console.log(record.filteredMessage); } };
+ * isLogRecordTransport(recordTransport); // true
+ * @memberOf module:Logging
+ */
+export const isLogRecordTransport = (
+  value: unknown
+): value is LogRecordTransport => {
+  if (!value || (typeof value !== "object" && typeof value !== "function"))
+    return false;
+  try {
+    const log = (value as { log?: unknown }).log;
+    return typeof log === "function" && log.length <= 1;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * @description Determines whether a value is a string-only transport.
+ * @summary Returns `true` for a non-null object or function that is not already record-aware (see {@link isLogRecordTransport}) and exposes a callable `write` method. The `log` and `write` property probes are guarded so throwing getters are treated as absent. This is the compatibility contract for legacy `{ write(chunk) }` transports, Pino destination streams, and Winston transports; record-aware transports that also happen to define `write` are classified only as record transports.
+ * @param {unknown} value - The candidate transport value to inspect.
+ * @returns {boolean} `true` when `value` structurally implements {@link LogStringTransport}; otherwise `false`.
+ * @function isLogStringTransport
+ * @example
+ * isLogStringTransport({ write(chunk) { process.stdout.write(chunk); } }); // true
+ * @memberOf module:Logging
+ */
+export const isLogStringTransport = (
+  value: unknown
+): value is LogStringTransport => {
+  if (!value || (typeof value !== "object" && typeof value !== "function"))
+    return false;
+  if (isLogRecordTransport(value)) return false;
+  try {
+    return typeof (value as { write?: unknown }).write === "function";
+  } catch {
+    return false;
+  }
+};
+
+const getTransportId = (transport: unknown): string | undefined => {
+  try {
+    const idValue = (transport as { id?: unknown }).id;
+    return typeof idValue === "string" && idValue.length ? idValue : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * @description Resolves and deduplicates a configured transport list.
+ * @summary Normalizes the `transports` configuration into an ordered array of usable values. Non-array input yields an empty array; nullish or non-object/non-function entries are dropped; repeated object references are kept only once; and when a transport exposes a readable non-empty string `id`, only the first transport carrying that id is kept. The `id` probe is guarded so a throwing getter is treated as absent. The first-seen order is preserved, and the input array is never mutated. Pino and Winston also use this helper before filtering record-aware entries out of their native transport lists.
+ * @param {unknown} transports - The raw `transports` configuration value to resolve.
+ * @returns {unknown[]} A new array of valid, deduplicated transports in first-seen order.
+ * @function resolveTransportList
+ * @example
+ * const first = { id: "sink", write() {} };
+ * const duplicate = { id: "sink", write() {} };
+ * resolveTransportList([first, first, duplicate, null]);
+ * // => [first]
+ * @memberOf module:Logging
+ */
+export const resolveTransportList = (transports: unknown): unknown[] => {
+  if (!Array.isArray(transports)) return [];
+  const seenObjects = new Set<unknown>();
+  const seenIds = new Set<string>();
+  const resolved: unknown[] = [];
+  transports.forEach((transport) => {
+    if (
+      !transport ||
+      (typeof transport !== "object" && typeof transport !== "function")
+    )
+      return;
+    if (seenObjects.has(transport)) return;
+    seenObjects.add(transport);
+    const id = getTransportId(transport);
+    if (id !== undefined) {
+      if (seenIds.has(id)) return;
+      seenIds.add(id);
+    }
+    resolved.push(transport);
+  });
+  return resolved;
+};
 
 /**
  * @description Envelope keys owned by the logging engine rather than by callers.
@@ -58,7 +165,7 @@ export const RESERVED_LOG_META_KEYS: ReadonlySet<string> = new Set([
 
 /**
  * @description Removes reserved envelope keys from caller-supplied metadata.
- * @summary Returns a shallow copy of `meta` without any {@link RESERVED_LOG_META_KEYS}, so adapters can merge user metadata without letting it override engine-owned fields. Non-reserved keys are preserved unchanged, and the original object is never mutated.
+ * @summary Returns a shallow copy of `meta` without any {@link RESERVED_LOG_META_KEYS}, so adapters can merge user metadata without letting it override engine-owned fields. The unsafe keys `__proto__` and `toJSON` are also dropped. Non-reserved keys are preserved unchanged, and the original object is never mutated.
  * @param {LogMeta} [meta] - The caller-supplied metadata to sanitize.
  * @return {LogMeta | undefined} A sanitized copy, or the original `undefined`/empty input.
  * @function stripReservedLogMeta
@@ -70,7 +177,13 @@ export const stripReservedLogMeta = (
   if (!meta) return meta;
   const sanitized: LogMeta = {};
   Object.keys(meta).forEach((key) => {
-    if (!RESERVED_LOG_META_KEYS.has(key)) sanitized[key] = meta[key];
+    if (
+      key === "__proto__" ||
+      key === "toJSON" ||
+      RESERVED_LOG_META_KEYS.has(key)
+    )
+      return;
+    sanitized[key] = meta[key];
   });
   return sanitized;
 };
@@ -227,8 +340,19 @@ export class MiniLogger implements Logger {
     return [];
   }
 
+  /**
+   * @description Resolves the effective filter chain for a configuration snapshot.
+   * @summary When `config.filters` is omitted (`undefined`), returns the shared default {@link RedactingFilter} unless `config.redaction.enabled` is explicitly `false`, in which case it returns an empty chain. When `config.filters` is an explicit array (including `[]` or a custom filter list), it replaces the default chain entirely and only entries that are non-null objects with a callable `filter` method are kept. This is why `redaction.enabled: false` disables the default redaction, while an explicit empty or custom `filters` array also opts out of it.
+   * @param {LoggingConfig} config - The configuration snapshot whose `filters` and `redaction` settings are resolved.
+   * @returns {LoggingFilter[]} The ordered filter chain to apply to messages and metadata.
+   */
   protected resolveFilters(config: LoggingConfig): LoggingFilter[] {
-    const candidate = config.filters || [];
+    const candidate = config.filters;
+    if (candidate === undefined) {
+      return config.redaction?.enabled === false
+        ? []
+        : [defaultRedactingFilter];
+    }
     if (!Array.isArray(candidate)) return [];
     return candidate.filter(
       (entry): entry is LoggingFilter =>
@@ -256,6 +380,36 @@ export class MiniLogger implements Logger {
   }
 
   /**
+   * @description Applies metadata filtering to a structured metadata object.
+   * @summary First creates a defensive clone with {@link sanitizeMeta} so the caller's metadata object is never mutated and circular or overly deep structures are made safe; the clone also strips `__proto__`/`toJSON`, drops functions and symbols, converts BigInt to strings, normalizes opaque values to safe placeholders, and replaces unreadable getters fail-closed. It then runs only the filters in the effective chain that implement {@link LoggingFilter.filterMeta}, in configured order, passing a fresh context copy to each. A filter returning an object replaces the current metadata; a non-object return, thrown error, or missing `filterMeta` leaves the metadata as-is. The returned object becomes `LogRecord.meta` and is therefore the filtered metadata consumed by console raw/JSON output, Pino and Winston.
+   * @param {LogMeta} meta - The caller-supplied metadata to clone and filter.
+   * @param {string[]} context - The resolved context segments for the log entry.
+   * @param {LoggingConfig} config - The configuration snapshot providing the effective filter chain and redaction settings.
+   * @returns {LogMeta} A filtered, caller-safe metadata object for the normalized record.
+   */
+  protected applyMetaFilters(
+    meta: LogMeta,
+    context: string[],
+    config: LoggingConfig
+  ): LogMeta {
+    const filters = this.resolveFilters(config).filter(
+      (filter) => typeof filter.filterMeta === "function"
+    );
+    let current = sanitizeMeta(meta);
+    for (const filter of filters) {
+      const filterMeta = filter.filterMeta;
+      if (typeof filterMeta !== "function") continue;
+      try {
+        const next = filterMeta.call(filter, config, current, [...context]);
+        if (next && typeof next === "object") current = next;
+      } catch {
+        continue;
+      }
+    }
+    return current;
+  }
+
+  /**
    * @description Creates a formatted log string.
    * @summary Generates a log string with timestamp, colored log level, context, and message.
    * @param {LogLevel} [level] - The log level for this message. Omitted (`undefined`) for action entries, which carry no severity level.
@@ -278,7 +432,7 @@ export class MiniLogger implements Logger {
 
   /**
    * @description Normalizes a log call into a single structured {@link LogRecord}.
-   * @summary The first half of the normalize→render→emit contract: it captures a consistent configuration snapshot (via {@link MiniLogger.getConfigSnapshot}) and context, applies the configured {@link LoggingFilter} chain to the message (and metadata), extracts error details (`code`, `name`, stack label and rendered stack) and resolves timestamp/correlation fields. Every logging method funnels through here, so all backends see the same normalized fields rather than re-deriving them. Adapters override {@link MiniLogger.emit} rather than this method unless they need to change normalization itself.
+   * @summary The first half of the normalize→render→emit contract: it captures a consistent configuration snapshot (via {@link MiniLogger.getConfigSnapshot}) and context, applies the configured {@link LoggingFilter} chain to the message and (via {@link MiniLogger.applyMetaFilters}) to a defensively cloned metadata object, extracts error details (`code`, `name`, stack label and rendered stack, filtering the error message/stack text and the derived `errorName` as well) and resolves timestamp/correlation fields. The live `LogRecord.error` keeps the original `Error` instance (including its original `name`) for record-aware transports, while `errorName` stores the filtered name for rendered output. Metadata is redacted by default through the built-in {@link RedactingFilter} unless disabled or replaced by an explicit filter list; the filtered object is stored on `LogRecord.meta`, and `metaString` is additionally run through the message filter chain for rendered output compatibility. Every logging method funnels through here, so all backends see the same normalized fields rather than re-deriving them. Adapters override {@link MiniLogger.emit} rather than this method unless they need to change normalization itself.
    * @param {LogLevel} [level] - The severity level for the entry. Omitted (`undefined`) when building an action record.
    * @param {StringLike | Error} message - The message to normalize, or an {@link Error} whose message should be used.
    * @param {Error} [error] - Optional error to extract stack trace and code/name metadata from.
@@ -317,7 +471,12 @@ export class MiniLogger implements Logger {
     const isAction = action !== undefined;
     const showMeta = isAction || Boolean(configSnapshot.meta);
     const metaPayload = showMeta && meta ? meta : undefined;
-    const metaString = metaPayload ? this.formatMeta(metaPayload) : undefined;
+    const filteredMeta = metaPayload
+      ? this.applyMetaFilters(metaPayload, contextSegments, configSnapshot)
+      : undefined;
+    const metaString = filteredMeta
+      ? this.formatMeta(filteredMeta)
+      : undefined;
     const filteredMetaString = metaString
       ? this.applyFilters(metaString, contextSegments, configSnapshot)
       : undefined;
@@ -341,14 +500,29 @@ export class MiniLogger implements Logger {
       }
       const candidateName = (candidate as { name?: unknown }).name;
       if (typeof candidateName === "string" && candidateName.length) {
-        errorName = candidateName;
+        errorName = this.applyFilters(
+          candidateName,
+          contextSegments,
+          configSnapshot
+        );
       }
       if (candidate.stack) {
         stackLabel =
-          typeof message === "string" ? filteredMessage : candidate.message;
+          typeof message === "string"
+            ? filteredMessage
+            : this.applyFilters(
+                String(candidate.message ?? ""),
+                contextSegments,
+                configSnapshot
+              );
+        const filteredStack = this.applyFilters(
+          candidate.stack,
+          contextSegments,
+          configSnapshot
+        );
         const styledStack = styleEnabled
-          ? Logging.theme(candidate.stack, "stack", level)
-          : candidate.stack;
+          ? Logging.theme(filteredStack, "stack", level)
+          : filteredStack;
         stack = ` | ${stackLabel} - Stack trace:\n${styledStack}`;
       }
     }
@@ -357,7 +531,7 @@ export class MiniLogger implements Logger {
       level,
       message: rawMessage,
       context: contextSegments,
-      meta: metaPayload,
+      meta: filteredMeta,
       error: caught,
       timestamp,
       correlationId,
@@ -373,6 +547,58 @@ export class MiniLogger implements Logger {
       app: typeof app === "string" && app.length ? app : undefined,
       separator,
     };
+  }
+
+  /**
+   * @description Builds a redacted copy of an error for native structured serialization.
+   * @summary Copies the error into a new {@link Error} whose `name`, `message` and `stack` are all rewritten by the active message filter chain, and meta-filters the error's own enumerable extra properties (excluding `message`, `name` and `stack`) through {@link MiniLogger.applyMetaFilters}. Getter failures become `"[Unreadable]"`, and `__proto__`/`toJSON` are skipped when copying extras. Used by the Pino and Winston adapters so native serialized `err`/`stack` fields (including `Error.name` and `errorName`) do not leak secrets; the original live {@link Error} instance, with its original `name`, remains on `LogRecord.error` for record-aware transports.
+   * @param {Error} error - The live error to serialize safely.
+   * @param {LoggingConfig} config - The configuration snapshot providing the effective filter chain.
+   * @param {string[]} context - The resolved context segments for the entry.
+   * @returns {Error} A new Error carrying filtered name/message/stack and meta-filtered extra own properties.
+   */
+  protected serializeError(
+    error: Error,
+    config: LoggingConfig,
+    context: string[]
+  ): Error {
+    const safeMessage = this.applyFilters(
+      String(error.message ?? ""),
+      context,
+      config
+    );
+    const serialized = new Error(safeMessage);
+    if (error.name)
+      serialized.name = this.applyFilters(String(error.name), context, config);
+    if (typeof error.stack === "string") {
+      serialized.stack = this.applyFilters(error.stack, context, config);
+    }
+    const extras: Record<string, unknown> = {};
+    try {
+      Object.keys(error).forEach((key) => {
+        if (key === "message" || key === "name" || key === "stack") return;
+        try {
+          extras[key] = (error as unknown as Record<string, unknown>)[key];
+        } catch {
+          extras[key] = "[Unreadable]";
+        }
+      });
+    } catch {
+      return serialized;
+    }
+    if (Object.keys(extras).length) {
+      const safeExtras = this.applyMetaFilters(extras, context, config);
+      Object.keys(safeExtras).forEach((key) => {
+        if (key === "__proto__" || key === "toJSON") return;
+        try {
+          (serialized as unknown as Record<string, unknown>)[key] =
+            safeExtras[key];
+        } catch {
+          return;
+        }
+      });
+    }
+    return serialized;
   }
 
   /**
@@ -502,13 +728,164 @@ export class MiniLogger implements Logger {
   }
 
   /**
+   * @description Resolves the configured transports for a log record or configuration.
+   * @summary Delegates to {@link resolveTransportList} so the configured `transports` array is normalized, invalid entries are dropped, and duplicates are removed by object identity and non-empty string `id` while preserving first-seen order.
+   * @param {LoggingConfig} config - The configuration snapshot whose `transports` array should be resolved.
+   * @returns {unknown[]} The deduplicated transport list.
+   */
+  protected resolveTransports(config: LoggingConfig): unknown[] {
+    return resolveTransportList(config.transports);
+  }
+
+  /**
+   * @description Dispatches one normalized record to every configured transport.
+   * @summary Iterates the deduplicated transports from {@link MiniLogger.resolveTransports} and calls the matching contract: record-aware transports (via {@link isLogRecordTransport}) receive `log(record)` (including the live `Error` instance when present), while string-only transports (via {@link isLogStringTransport}) receive `write(rendered)`. When `recordAwareOnly` is `true`, string-only transports are skipped so Pino and Winston can leave them to their native driver. Transport detection and `id` probes are guarded against throwing getters. Re-entrancy is guarded per transport object and id so a transport that logs internally cannot recursively dispatch to itself. A transport that throws is isolated and skipped without preventing remaining transports or the caller's backend from running; entries that implement neither contract are ignored.
+   * @param {LogRecord} record - The normalized record (with already-filtered message and metadata) to deliver.
+   * @param {string} rendered - The rendered line passed to string-only transports; ignored by record-aware transports.
+   * @param {boolean} [recordAwareOnly=false] - When `true`, dispatch only to record-aware transports and leave string-only transports to the native adapter.
+   * @returns {void}
+   * @mermaid
+   * %%{init: {'theme':'base','themeVariables':{'primaryColor':'#E8F0FE','primaryTextColor':'#1A1A1A','primaryBorderColor':'#7A9CC6','lineColor':'#5B7C99','actorBkg':'#E8F0FE','actorBorder':'#7A9CC6','actorTextColor':'#1A1A1A','signalColor':'#4A6B8A','signalTextColor':'#1A1A1A','activationBkgColor':'#D6E4F5','activationBorderColor':'#7A9CC6'}}}%%
+   * sequenceDiagram
+   *   autonumber
+   *   participant E as emit
+   *   participant D as dispatchTransports
+   *   participant T as Transport
+   *   E->>D: dispatchTransports(record, rendered, recordAwareOnly)
+   *   activate D
+   *   loop each deduplicated transport
+   *     alt record-aware transport
+   *       D->>T: log(record)
+   *       activate T
+   *       T-->>D: return or thrown error isolated
+   *       deactivate T
+   *     else string-only transport
+   *       D->>T: write(rendered)
+   *       activate T
+   *       T-->>D: return or thrown error isolated
+   *       deactivate T
+   *     end
+   *   end
+   *   deactivate D
+   */
+  protected dispatchTransports(
+    record: LogRecord,
+    rendered: string,
+    recordAwareOnly = false
+  ): void {
+    const transports = this.resolveTransports(record.config);
+    transports.forEach((transport) => {
+      const recordAware = isLogRecordTransport(transport);
+      if (recordAwareOnly && !recordAware) return;
+      if (!recordAware && !isLogStringTransport(transport)) return;
+      const target = transport as object;
+      const id = getTransportId(transport);
+      if (
+        activeTransportObjects.has(target) ||
+        (id !== undefined && activeTransportIds.has(id))
+      )
+        return;
+      activeTransportObjects.add(target);
+      if (id !== undefined) activeTransportIds.add(id);
+      try {
+        if (recordAware) {
+          (transport as LogRecordTransport).log(record);
+        } else {
+          (transport as LogStringTransport).write(rendered);
+        }
+      } catch {
+        return;
+      } finally {
+        activeTransportObjects.delete(target);
+        if (id !== undefined) activeTransportIds.delete(id);
+      }
+    });
+  }
+
+  private runTransportLifecycle(
+    method: "flush" | "close",
+    recordAwareOnly = false
+  ): Promise<void> {
+    const transports = this.resolveTransports(this.getConfigSnapshot());
+    const tasks: Promise<void>[] = [];
+    transports.forEach((transport) => {
+      if (recordAwareOnly && !isLogRecordTransport(transport)) return;
+      try {
+        const fn = (transport as Record<string, unknown>)[method];
+        if (typeof fn !== "function") return;
+        const result = (fn as () => unknown).call(transport);
+        if (
+          result !== null &&
+          result !== undefined &&
+          typeof (result as PromiseLike<unknown>).then === "function"
+        ) {
+          tasks.push(
+            Promise.resolve(result).then(
+              () => undefined,
+              () => undefined
+            )
+          );
+        }
+      } catch {
+        return;
+      }
+    });
+    return Promise.all(tasks).then(() => undefined);
+  }
+
+  /**
+   * @description Invokes the `flush` lifecycle hook on configured transports.
+   * @summary Resolves transports from the current configuration snapshot, calls each transport's `flush()` method when present, and awaits any Promise-like results. The `flush` property probe is guarded against throwing getters. When `recordAwareOnly` is `true`, string-only transports are skipped (used by the Pino and Winston adapters, which handle their native drivers separately). Missing hooks are ignored, and thrown errors or rejected promises from individual transports are isolated so the returned Promise always resolves.
+   * @param {boolean} [recordAwareOnly=false] - When `true`, flush only record-aware transports.
+   * @returns {Promise<void>} A Promise that resolves once all invoked flush hooks have settled.
+   */
+  protected flushTransports(recordAwareOnly = false): Promise<void> {
+    return this.runTransportLifecycle("flush", recordAwareOnly);
+  }
+
+  /**
+   * @description Invokes the `close` lifecycle hook on configured transports.
+   * @summary Resolves transports from the current configuration snapshot, calls each transport's `close()` method when present, and attaches settlement handling to any Promise-like results. The `close` property probe is guarded against throwing getters. When `recordAwareOnly` is `true`, string-only transports are skipped (used by the Pino and Winston adapters, which close their native drivers separately). Missing hooks are ignored and transport failures are isolated. Callers that must wait for asynchronous cleanup should await the returned Promise; the public {@link MiniLogger.close} method starts this work without waiting.
+   * @param {boolean} [recordAwareOnly=false] - When `true`, close only record-aware transports.
+   * @returns {Promise<void>} A Promise that resolves once all invoked close hooks have settled.
+   */
+  protected closeTransports(recordAwareOnly = false): Promise<void> {
+    return this.runTransportLifecycle("close", recordAwareOnly);
+  }
+
+  /**
+   * @description Flushes pending output on all configured transports.
+   * @summary Starts {@link MiniLogger.flushTransports} for the full transport list (both record-aware and string-only transports) and supports dual callback-vs-Promise semantics. Each transport's `flush` property is probed defensively (a throwing getter is ignored). When `cb` is supplied the method returns `void` and invokes the callback once flushing settles; because transport flush failures are isolated, the callback is invoked without an error. When `cb` is omitted the returned Promise resolves after all `flush()` hooks settle.
+   * @param {function(Error): void} [cb] - Optional callback invoked once transport flushing settles; passing it switches to callback mode.
+   * @returns {void | Promise<void>} `void` in callback mode, otherwise a Promise that resolves when transport flushing completes.
+   */
+  flush(cb?: (err?: Error) => void): void | Promise<void> {
+    const flushed = this.flushTransports();
+    if (cb) {
+      flushed.then(() => cb());
+      return;
+    }
+    return flushed;
+  }
+
+  /**
+   * @description Closes configured transports without blocking the caller.
+   * @summary Starts {@link MiniLogger.closeTransports} for the full transport list, invoking each transport's optional `close()` hook. Each transport's `close` property is probed defensively (a throwing getter is ignored). The returned Promise from the lifecycle runner is intentionally not awaited, though its settlement and any rejections are handled; transport failures are isolated, so this is safe to call during shutdown after {@link MiniLogger.flush}.
+   * @returns {void}
+   */
+  close(): void {
+    void this.closeTransports();
+  }
+
+  /**
    * @description Renders and writes a normalized {@link LogRecord} to the console.
-   * @summary The final step of the normalize→render→emit contract. Action entries (those carrying an `action`) are always written through `console.log` and bypass level routing, while severity entries are dispatched to the console method resolved by {@link MiniLogger.methodFor}. Backends such as pino and winston override this method to forward the record to their native driver, so this is the single extension point for output.
+   * @summary The final step of the normalize→render→emit contract. It first renders the record and dispatches it to configured transports via {@link MiniLogger.dispatchTransports} (record-aware transports receive the filtered record and live `Error` instance, string-only transports receive the rendered line), then writes the line to the console. Action entries (those carrying an `action`) are always written through `console.log` and bypass level routing, while severity entries are dispatched to the console method resolved by {@link MiniLogger.methodFor}. Backends such as pino and winston override this method to forward the record to their native driver alongside record-aware transports, so this is the single extension point for output.
    * @param {LogRecord} record - The normalized record to render and emit.
    * @return {void}
    */
   protected emit(record: LogRecord): void {
     const formatted = this.renderRecord(record);
+    this.dispatchTransports(record, formatted);
     if (record.action !== undefined) {
       this.write(console.log, formatted);
       return;
@@ -720,6 +1097,12 @@ export class MiniLogger implements Logger {
     this._configCache = undefined;
   }
 
+  /**
+   * @description Returns the logger's root context segments.
+   * @summary Returns a fresh copy of the base context so callers cannot mutate
+   * the logger's internal root context.
+   * @returns {string[]} A copy of the root context segments.
+   */
   get root(): string[] {
     return [...this.baseContext];
   }
@@ -1278,9 +1661,22 @@ export class Logging {
     }, text);
   }
 
+  /**
+   * @description Registers a custom log parameter descriptor.
+   * @summary Delegates to the shared log parameter registry used by
+   * placeholder interpolation and pattern rendering.
+   * @param {LogParameterDescriptor} descriptor - Descriptor to register.
+   * @returns {unknown} The result of the registry's `register` call.
+   */
   static register(descriptor: LogParameterDescriptor) {
     return logParameterRegistry.register(descriptor);
   }
+  /**
+   * @description Removes a previously registered log parameter descriptor.
+   * @summary Delegates to the shared log parameter registry.
+   * @param {string} key - Descriptor key to remove.
+   * @returns {unknown} The result of the registry's `unregister` call.
+   */
   static unregister(key: string) {
     return logParameterRegistry.unregister(key);
   }

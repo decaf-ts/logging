@@ -9,7 +9,104 @@ import { LoggingMode, LogLevel } from "./constants";
  */
 export type StringLike = string | { toString: () => string };
 
+/**
+ * @description A structured metadata bag attached to a log entry.
+ * @summary Maps arbitrary caller-supplied field names to values. Metadata is defensively cloned via {@link sanitizeMeta} before metadata filters run — stripping `__proto__`/`toJSON`, dropping functions and symbols, converting BigInt values to strings, normalizing opaque objects (`Date`, `RegExp`, `Error`, `Map`, `Set`, `ArrayBuffer`, buffer views) to safe string/object/placeholder representations, and replacing unreadable, cyclic or over-deep entries — then filtered by the active filter chain (by default through {@link RedactingFilter}, or by any configured {@link LoggingFilter} that implements {@link LoggingFilter.filterMeta}) and structured backends strip reserved envelope keys before merging it into the emitted record.
+ * @typedef {Object<string, unknown>} LogMeta
+ * @memberOf module:Logging
+ */
 export type LogMeta = Record<string, unknown>;
+
+/**
+ * @description A record-aware log transport contract.
+ * @summary Receives the normalized {@link LogRecord} produced by {@link MiniLogger} instead of a pre-rendered string. A transport is treated as record-aware when it exposes a callable `log(record)` method that declares at most one argument ({@link isLogRecordTransport}); the logger dispatches every emitted record to it. A transport may also expose an optional stable non-empty string `id` (used to deduplicate the resolved transport list by id), an optional `flush()` hook awaited by `logger.flush()`, and an optional `close()` hook invoked by `logger.close()`. Errors thrown by `log()` are isolated so one broken transport cannot block other transports or the native backend. Pino and Winston adapters dispatch record-aware transports alongside their native driver and exclude them from the native transport list.
+ * @interface LogRecordTransport
+ * @memberOf module:Logging
+ */
+export interface LogRecordTransport {
+  /**
+   * @description Optional stable identifier for transport deduplication.
+   * @summary When set to a non-empty string, only the first transport carrying a given `id` is kept in the resolved transport list; repeated object references are also deduplicated. Non-string or empty values are ignored, and a throwing `id` getter is treated as absent.
+   */
+  readonly id?: string;
+  /**
+   * @description Delivers a normalized log record to the destination.
+   * @summary Called by {@link MiniLogger.dispatchTransports} for every emitted record. The method must accept zero or one declared argument so it is classified as record-aware rather than as a string-only `write` transport; a second declared parameter prevents record-transport detection. Transport detection probes `log` defensively, so a throwing getter is treated as absent.
+   * @param {LogRecord} record - The normalized record carrying the raw and filtered message, filtered structured meta, error details, context segments and configuration snapshot.
+   * @returns {void}
+   */
+  log(record: LogRecord): void;
+  /**
+   * @description Flushes buffered output.
+   * @summary Optional lifecycle hook invoked by {@link MiniLogger.flush} and by the Pino/Winston `flush` overrides, and awaited when it returns a Promise. The `flush` property probe is guarded against throwing getters; thrown errors and rejected promises are isolated and never fail the logger flush.
+   * @returns {void | Promise<void>}
+   */
+  flush?(): void | Promise<void>;
+  /**
+   * @description Releases transport resources.
+   * @summary Optional lifecycle hook invoked by {@link MiniLogger.close} and by the Pino/Winston `close` overrides. The `close` property probe is guarded against throwing getters. It is fire-and-forget: a returned Promise is not awaited, though its rejection is handled, and thrown errors are isolated.
+   * @returns {void | Promise<void>}
+   */
+  close?(): void | Promise<void>;
+}
+
+/**
+ * @description A string-only transport contract for legacy destinations.
+ * @summary Receives each rendered log line as a string through `write(chunk)`. It is recognized when the object is not record-aware and exposes a callable `write(chunk)` method ({@link isLogStringTransport}). String-only transports remain compatible with the Pino destination-stream path and the Winston transport list, while the core {@link MiniLogger} writes the rendered string to them. Optional `id`, `flush()` and `close()` follow the same deduplication and lifecycle rules as {@link LogRecordTransport}.
+ * @interface LogStringTransport
+ * @memberOf module:Logging
+ */
+export interface LogStringTransport {
+  /**
+   * @description Optional stable identifier for transport deduplication.
+   * @summary When set to a non-empty string, only the first transport carrying a given `id` is kept in the resolved transport list; repeated object references are also deduplicated. Non-string or empty values are ignored, and a throwing `id` getter is treated as absent.
+   */
+  readonly id?: string;
+  /**
+   * @description Writes a rendered log line to the destination.
+   * @summary Called by the core {@link MiniLogger} with the fully formatted line, and used natively by the Pino adapter as a destination stream `write` method. Record-aware transports are never treated as string transports; the `write` property probe is guarded against throwing getters.
+   * @param {string} chunk - The rendered log line or structured payload chunk to write.
+   * @returns {void}
+   */
+  write(chunk: string): void;
+  /**
+   * @description Flushes buffered output.
+   * @summary Optional lifecycle hook invoked by {@link MiniLogger.flush} and awaited when it returns a Promise. The `flush` property probe is guarded against throwing getters; thrown errors and rejected promises are isolated and never fail the logger flush.
+   * @returns {void | Promise<void>}
+   */
+  flush?(): void | Promise<void>;
+  /**
+   * @description Releases transport resources.
+   * @summary Optional lifecycle hook invoked by {@link MiniLogger.close}. The `close` property probe is guarded against throwing getters. It is fire-and-forget: a returned Promise is not awaited, though its rejection is handled, and thrown errors are isolated.
+   * @returns {void | Promise<void>}
+   */
+  close?(): void | Promise<void>;
+}
+
+/**
+ * @description A transport accepted by the logging configuration.
+ * @summary Union of a record-aware {@link LogRecordTransport} and a string-only {@link LogStringTransport}. The logger classifies each configured transport at dispatch time, deduplicates the list by object identity and non-empty string `id` via {@link resolveTransportList}, and isolates failures from individual transports.
+ * @typedef {(LogRecordTransport|LogStringTransport)} LogTransport
+ * @memberOf module:Logging
+ */
+export type LogTransport = LogRecordTransport | LogStringTransport;
+
+/**
+ * @description Configuration for built-in log redaction.
+ * @summary Controls the {@link RedactingFilter} that {@link MiniLogger} installs by default when `filters` is omitted. Set `enabled: false` to disable the default redaction (or to make an explicitly configured {@link RedactingFilter} a pass-through), override `replacement` to change the masking text, and replace `keys` and/or `patterns` to customize which structured field names and string patterns are redacted. Invalid regular expression patterns are skipped rather than throwing.
+ * @typedef {object} LogRedactionConfig
+ * @property {boolean} [enabled=true] - Whether redaction is active. `false` disables redaction for the default filter and makes an explicit {@link RedactingFilter} return input unchanged.
+ * @property {string} [replacement="[REDACTED]"] - Text substituted for redacted keys and pattern matches. Defaults to {@link DefaultRedactionReplacement}.
+ * @property {string[]} [keys] - Structured metadata field names to redact. Configured names and candidate fields are normalized (lowercased, non-alphanumeric stripped) and matched on equality; configured keys with a normalized length of at least four also match field names that start with or end with them, covering variants such as `clientSecret`, `PASSWORD_HASH`, `userPassword` and `x-api-key`. Defaults to {@link DefaultRedactionKeys}.
+ * @property {string[]} [patterns] - Regular-expression source strings applied to message text and string metadata values with the `gi` flags, including quoted JSON keys/values, prefixed env/header names and `authorization`/`cookie`/`set-cookie` headers. Defaults to {@link DefaultRedactionPatterns}; empty or invalid entries are skipped.
+ * @memberOf module:Logging
+ */
+export type LogRedactionConfig = {
+  enabled?: boolean;
+  replacement?: string;
+  keys?: string[];
+  patterns?: string[];
+};
 
 /**
  * @description A minimal, internal structured form of a single log entry.
@@ -19,7 +116,7 @@ export type LogMeta = Record<string, unknown>;
  * @property {string} message - The raw message exactly as supplied to the logger: the literal string, or the `message` of an {@link Error} argument. It is never mutated by filters.
  * @property {string[]} context - The resolved context segments (class, method, etc.) joined by the renderer to form the context column.
  * @property {LogMeta} [meta] - The structured metadata to render, present only when metadata was supplied and display is enabled (or the entry is an action, whose meta is always shown).
- * @property {Error} [error] - The {@link Error} the entry describes, whether passed explicitly or supplied as the message itself.
+ * @property {Error} [error] - The live {@link Error} the entry describes, whether passed explicitly or supplied as the message itself. Native Pino/Winston output serializes a redacted copy (filtered message, stack and extra own properties) while this original instance is preserved unchanged for record-aware transports.
  * @property {string} [timestamp] - ISO-8601 timestamp captured when `config.timestamp` is enabled; `undefined` otherwise.
  * @property {string} [correlationId] - The configured correlation identifier, stringified for safe rendering and adapter passthrough.
  * @property {string} [action] - The action name for a level-less action entry. Its presence marks the record as an action and routes it through the always-enabled channel.
@@ -27,7 +124,7 @@ export type LogMeta = Record<string, unknown>;
  * @property {number} [errorCode] - The numeric `code` carried by the error object, when present.
  * @property {string} [errorName] - The non-empty `name` carried by the error object, when present.
  * @property {string} [stack] - The fully rendered stack suffix (label plus styled trace, prefixed for inline rendering). Distinct from {@link LogRecord.stackLabel}: `stack` is the display-ready block, while `stackLabel` is only its leading label.
- * @property {string} [stackLabel] - The human-readable label introducing the stack trace (the filtered message, or the error message when no string message was supplied). This is the bare label extracted from the rendered `stack`.
+ * @property {string} [stackLabel] - The human-readable label introducing the stack trace (the filtered message, or the filtered error message when no string message was supplied). This is the bare label extracted from the rendered `stack`.
  * @property {string} filteredMessage - The message after the configured {@link LoggingFilter} chain has run. This is what renderers display, and it differs from `message` whenever filters rewrite the text.
  * @property {string} [metaString] - The filtered JSON/string rendering of `meta`, produced once so the default renderer and adapters share the same metadata text.
  * @property {LoggingConfig} config - A snapshot of the logger configuration captured at record-build time, so later config changes cannot retroactively alter an in-flight record.
@@ -286,12 +383,25 @@ export interface LoggingFilter {
    * @return {string} Filtered message string.
    */
   filter(config: LoggingConfig, message: string, context: string[]): string;
+  /**
+   * @description Apply filtering logic to structured metadata.
+   * @summary Optional companion to {@link LoggingFilter.filter}. When present, the logger runs it on the metadata bag (after a defensive clone via {@link sanitizeMeta}) so structured fields and nested string values can be redacted before both rendered and structured emission. Returning a non-object value, throwing, or omitting the method leaves the current metadata unchanged for that filter; filters run in configured order.
+   * @param {LoggingConfig} config - Active logging configuration.
+   * @param {LogMeta} meta - Current structured metadata clone to filter.
+   * @param {string[]} context - Context identifiers associated with the message.
+   * @returns {LogMeta} The filtered metadata object, or the input value when no change is required.
+   */
+  filterMeta?(
+    config: LoggingConfig,
+    meta: LogMeta,
+    context: string[]
+  ): LogMeta;
 }
 
 /**
  * @description Configuration for the logging system.
- * @summary Defines the log level, verbosity, and other settings for logging.
- * @template TRANSPORT
+ * @summary Defines the log level, verbosity, filtering, redaction, transports, and other settings for logging.
+ * @template TRANSPORT The transport type accepted by the `transports` array.
  * @typedef {object} LoggingConfig
  * @property {string} env - The environment, e.g., "development", "production".
  * @property {LogLevel} level - The logging level.
@@ -308,8 +418,9 @@ export interface LoggingFilter {
  * @property {LoggingMode} format - The output format for log messages.
  * @property {string} pattern - The pattern to use for formatting log messages.
  * @property {(string|number)} [correlationId] - A correlation ID for tracking related log messages.
- * @property {(string[]|LoggingFilter[])} [filters] - An array of filters to apply to log messages.
- * @property {TRANSPORT[]} [transports] - An array of transports to use for logging.
+ * @property {(string[]|LoggingFilter[])} [filters] - Explicit filter chain for messages and metadata. When omitted (`undefined`), the logger uses the built-in {@link RedactingFilter} unless `redaction.enabled` is `false`; when an array is supplied (including an empty array or a custom filter list), it replaces the default filter chain entirely.
+ * @property {TRANSPORT[]} [transports] - Configured transports. Entries may be record-aware {@link LogRecordTransport} instances (`log(record)`) or string-only {@link LogStringTransport} instances (`write(chunk)`); the list is deduplicated by object identity and non-empty string `id` before dispatch.
+ * @property {LogRedactionConfig} [redaction] - Built-in redaction settings applied by {@link RedactingFilter}: enable/disable, replacement text, sensitive metadata keys and string patterns. Defaults come from {@link DefaultRedactionConfig}.
  * @property {Record<string, unknown>} [pinoOptions] - Native pino driver options forwarded to the pino constructor (e.g. `redact`, `serializers`, `transport`). Decaf-owned keys stay controlled by the adapter.
  * @memberOf module:Logging
  */
@@ -329,8 +440,17 @@ export type LoggingConfig<TRANSPORT = object> = {
   format: LoggingMode;
   pattern: string;
   correlationId?: string | number;
+  /**
+   * @description Explicit filter chain for messages and metadata.
+   * @summary When omitted, {@link MiniLogger} installs a default {@link RedactingFilter} unless `redaction.enabled` is `false`. Supplying any array — including `[]` or a custom filter list — replaces that default chain; include a {@link RedactingFilter} instance explicitly if custom filters should still redact.
+   */
   filters?: string[] | LoggingFilter[];
   transports?: TRANSPORT[];
+  /**
+   * @description Built-in redaction configuration.
+   * @summary Controls the default {@link RedactingFilter}: `enabled` toggles redaction, `replacement` overrides the masking text, and `keys`/`patterns` override the default sensitive field names and string patterns. When `enabled` is `false`, the default filter is not installed and an explicitly configured {@link RedactingFilter} becomes a pass-through.
+   */
+  redaction?: LogRedactionConfig;
   /**
    * @description Native pino driver options forwarded to the pino constructor.
    * @summary Lets consumers pass through pino-native capabilities such as `redact`, `serializers`, `formatters`, `hooks`, `base`, `mixin` and `transport` without the adapter re-implementing them. Decaf-owned keys (`level`, `name`, `customLevels`, `useOnlyCustomLevels`, `timestamp`) remain controlled by the adapter so level mapping and the timestamp contract stay consistent.
@@ -362,6 +482,9 @@ export type LoggerFactory<L extends Logger = Logger> = (
 /**
  * @description A theme option that is applied to a specific log element.
  * @summary This interface configures the foreground and background colors, as well as additional style directives for styled console output.
+ * @property {(number|number[])} [fg] - Foreground color value accepted by `styled-string-builder`.
+ * @property {(number|number[])} [bg] - Background color value accepted by `styled-string-builder`.
+ * @property {Array} [style] - Additional style directives accepted by `styled-string-builder`.
  * @interface ThemeOption
  * @memberOf module:Logging
  */
@@ -409,6 +532,9 @@ export interface Theme {
    */
   message: ThemeOption | ThemeOptionByLogLevel;
 
+  /**
+   * @description Styling for action identifiers in the output.
+   */
   action: ThemeOption | ThemeOptionByLogLevel;
 
   /**

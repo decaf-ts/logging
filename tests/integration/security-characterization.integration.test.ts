@@ -6,7 +6,6 @@ import {
   Logging,
   LoggingConfig,
   LoggingMode,
-  PatternFilter,
 } from "../../src";
 import { PinoLogger } from "../../src/pino/pino";
 import { WinstonLogger } from "../../src/winston/winston";
@@ -104,20 +103,42 @@ describe("Logging security characterization and SEC-LOG fixes", () => {
     expect(parsed.msg).toContain("boom-secret");
   });
 
-  it("characterization: pino json filters sanitize the message but not structured meta", () => {
+  it("pino json redacts structured meta with the default filter and honors configurable replacement", () => {
     configure({
       format: LoggingMode.JSON,
       meta: true,
-      filters: [new PatternFilter(/secret/g, "***")],
+      filters: undefined,
     });
     const { logger, sink } = buildPino();
 
-    logger.info("my secret value", { token: "secret-token", userId: "u1" });
+    logger.info("my secret value", {
+      token: "secret-token",
+      nested: { password: "hunter2" },
+      userId: "u1",
+    });
 
     const parsed = JSON.parse(sink.lines()[0]);
-    expect(parsed.msg).toBe("my *** value");
-    expect(parsed.token).toBe("secret-token");
+    expect(parsed.msg).toBe("my secret value");
+    expect(parsed.token).toBe("[REDACTED]");
+    expect(parsed.nested).toEqual({ password: "[REDACTED]" });
     expect(parsed.userId).toBe("u1");
+
+    configure({
+      format: LoggingMode.JSON,
+      meta: true,
+      filters: undefined,
+      redaction: { replacement: "[MASKED]" },
+    });
+    const custom = buildPino();
+    custom.logger.info("token=secret-token", {
+      token: "secret-token",
+      userId: "u1",
+    });
+
+    const customParsed = JSON.parse(custom.sink.lines()[0]);
+    expect(customParsed.msg).toBe("[MASKED]");
+    expect(customParsed.token).toBe("[MASKED]");
+    expect(customParsed.userId).toBe("u1");
   });
 
   it("characterization: pino spreads request-like meta verbatim without Nest request serialization", () => {

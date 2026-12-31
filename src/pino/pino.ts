@@ -5,8 +5,10 @@ import pino, {
   multistream,
 } from "pino";
 import {
+  isLogRecordTransport,
   Logging,
   MiniLogger,
+  resolveTransportList,
   ROOT_CONTEXT_SYMBOL,
   stripReservedLogMeta,
 } from "../logging";
@@ -75,25 +77,208 @@ const buildPinoOptions = (
   return options;
 };
 
+/**
+ * @description Tests whether a candidate transport can act as a Pino destination stream.
+ * @summary Rejects non-objects, record-aware transports (via {@link isLogRecordTransport}), and objects whose `write` property is not callable or whose `write` getter throws. Used by the constructor to keep record-aware transports out of Pino's destination list and to drop malformed string-only entries.
+ * @param {unknown} candidate - The configured transport to test.
+ * @returns {boolean} `true` when the candidate is a non-record-aware object with a callable `write`.
+ */
 const isDestinationStream = (
   candidate: unknown
 ): candidate is DestinationStream => {
   if (!candidate || typeof candidate !== "object") return false;
-  return typeof (candidate as DestinationStream).write === "function";
+  if (isLogRecordTransport(candidate)) return false;
+  try {
+    return typeof (candidate as DestinationStream).write === "function";
+  } catch {
+    return false;
+  }
 };
 
+/**
+ * @description Flushes every underlying Pino destination stream and aggregates their results.
+ * @summary Invokes each stream's optional `flush` hook, supporting callback-style (`flush(cb)`), Promise-returning (`flush()` returning a thenable), and synchronous/absent flushes. Each `flush` getter lookup and invocation is guarded (a throwing getter or call is reported as that stream's error), every stream is awaited before completion, and the first error encountered is propagated to `cb`; later errors are ignored. A stream with no flushable `flush` settles immediately.
+ * @param {DestinationStream[]} streams - The deduplicated destination streams backing the combined multistream.
+ * @param {function(Error): void} [cb] - Optional callback invoked once every stream has settled, with the first error if any.
+ * @returns {void}
+ */
+const flushDestinationStreams = (
+  streams: DestinationStream[],
+  cb?: (err?: Error) => void
+): void => {
+  let pending = streams.length;
+  let firstError: Error | undefined;
+  let completed = false;
+  const complete = (): void => {
+    if (completed) return;
+    completed = true;
+    if (cb) cb(firstError);
+  };
+  if (pending === 0) {
+    complete();
+    return;
+  }
+  const settle = (err?: unknown): void => {
+    if (err && !firstError) {
+      firstError = err instanceof Error ? err : new Error(String(err));
+    }
+    pending -= 1;
+    if (pending === 0) complete();
+  };
+  streams.forEach((stream) => {
+    let settled = false;
+    const done = (err?: unknown): void => {
+      if (settled) return;
+      settled = true;
+      settle(err);
+    };
+    let flushFn: unknown;
+    try {
+      flushFn = (stream as unknown as { flush?: unknown }).flush;
+    } catch (err) {
+      done(err);
+      return;
+    }
+    if (typeof flushFn !== "function") {
+      done();
+      return;
+    }
+    try {
+      if ((flushFn as { length?: number }).length === 0) {
+        const result = (
+          flushFn as (callback?: (err?: unknown) => void) => unknown
+        ).call(stream, done);
+        if (
+          result !== null &&
+          result !== undefined &&
+          typeof (result as PromiseLike<unknown>).then === "function"
+        ) {
+          (result as PromiseLike<unknown>).then(
+            () => done(),
+            (err) => done(err)
+          );
+        } else {
+          done();
+        }
+      } else {
+        const result = (
+          flushFn as (callback: (err?: Error) => void) => unknown
+        ).call(stream, (err?: Error) => done(err));
+        if (
+          result !== null &&
+          result !== undefined &&
+          typeof (result as PromiseLike<unknown>).then === "function"
+        ) {
+          (result as PromiseLike<unknown>).then(
+            () => done(),
+            (err) => done(err)
+          );
+        }
+      }
+    } catch (err) {
+      done(err);
+    }
+  });
+};
+
+const activeDestinationStreams = new WeakSet<object>();
+
+const reportDestinationError = (
+  stream: DestinationStream,
+  error: unknown
+): void => {
+  try {
+    const candidate = stream as unknown as {
+      emit?: unknown;
+      listenerCount?: unknown;
+    };
+    if (typeof candidate.emit !== "function") return;
+    const listeners =
+      typeof candidate.listenerCount === "function"
+        ? (candidate.listenerCount as (event: string) => number).call(
+            stream,
+            "error"
+          )
+        : 0;
+    if (listeners > 0) {
+      (candidate.emit as (event: string, err: unknown) => unknown).call(
+        stream,
+        "error",
+        error
+      );
+    }
+  } catch {
+    return;
+  }
+};
+
+const guardDestinationStream = (
+  stream: DestinationStream
+): DestinationStream => {
+  const target = stream as unknown as Record<string | symbol, unknown>;
+  let originalWrite: unknown;
+  try {
+    originalWrite = target.write;
+  } catch {
+    return stream;
+  }
+  if (typeof originalWrite !== "function") return stream;
+  const descriptor = Object.getOwnPropertyDescriptor(stream, "write");
+  if (descriptor && !descriptor.configurable && !descriptor.writable) {
+    return stream;
+  }
+  return new Proxy(stream as object, {
+    get(obj, prop) {
+      if (prop === "write") {
+        return (chunk: string): void => {
+          if (activeDestinationStreams.has(obj)) return;
+          activeDestinationStreams.add(obj);
+          try {
+            (originalWrite as (this: unknown, msg: string) => void).call(
+              obj,
+              chunk
+            );
+          } catch (error) {
+            reportDestinationError(stream, error);
+          } finally {
+            activeDestinationStreams.delete(obj);
+          }
+        };
+      }
+      const value = Reflect.get(obj, prop, obj);
+      if (prop === "constructor") return value;
+      return typeof value === "function" ? value.bind(obj) : value;
+    },
+  }) as DestinationStream;
+};
+
+/**
+ * @description Builds the Pino destination from configured transports.
+ * @summary Returns `undefined` when no transports are configured, deduplicates the list with {@link resolveTransportList}, and filters to valid destination streams with {@link isDestinationStream} (dropping record-aware transports and entries with a missing/throwing/non-callable `write`). Each retained stream is wrapped by a guarded Proxy whose `write` delegates to the configured stream: synchronous throws from the native destination are caught and never escape into the application, a reentrancy guard prevents recursive writes or duplicate emission while a write is active, and any existing `'error'` listeners on the stream are notified safely. A single configured stream is returned as that guarded Proxy (delegating all other property access to the configured stream); multiple streams are combined with Pino's `multistream` over the guarded streams and given an aggregating `flush(cb)` backed by {@link flushDestinationStreams} that flushes every underlying destination, waits for all of them, and propagates the first error.
+ * @param {DestinationStream[]} [transports] - The configured string-only transports.
+ * @returns {DestinationStream | undefined} The single guarded destination, aggregated multistream, or `undefined`.
+ */
 const buildDestination = (
   transports?: DestinationStream[]
 ): DestinationStream | undefined => {
   if (!transports || transports.length === 0) return undefined;
-  const streams = transports.filter(isDestinationStream);
-  if (streams.length <= 1) return streams[0];
-  return multistream(streams.map((stream) => ({ stream })));
+  const streams = resolveTransportList(transports).filter(
+    isDestinationStream
+  ) as DestinationStream[];
+  const guarded = streams.map(guardDestinationStream);
+  if (guarded.length <= 1) return guarded[0];
+  const combined = multistream(guarded.map((stream) => ({ stream })));
+  (
+    combined as DestinationStream & {
+      flush?: (cb?: (err?: Error) => void) => void;
+    }
+  ).flush = (cb?: (err?: Error) => void) => flushDestinationStreams(streams, cb);
+  return combined;
 };
 
 /**
  * @description A logger that is powered by the Pino logging library.
- * @summary This class extends {@link MiniLogger} and uses Pino as its underlying logging engine.
+ * @summary This class extends {@link MiniLogger} and uses Pino as its underlying logging engine. Native `child()` bindings are passed through the effective metadata filter chain so credentials and auth headers are redacted before reaching Pino, and errors serialized into native Pino payloads are redacted copies while record-aware transports still receive the live {@link Error}. Destination writes are isolated by the guarded proxy built in {@link buildDestination}: a throwing native destination stream cannot throw into application code, reentrant writes are suppressed to prevent recursion or duplicate emission, and existing stream `'error'` listeners are notified safely.
  * @param {string} [context] - The context (typically the class name) that this logger is associated with.
  * @param {Partial<LoggingConfig>} [conf] - Optional configuration to override global settings.
  * @param {PinoBaseLogger} [driver] - An optional, pre-existing Pino logger instance to use.
@@ -101,6 +286,7 @@ const buildDestination = (
  */
 export class PinoLogger extends MiniLogger implements Logger {
   protected pino: PinoBaseLogger;
+  private emitting = false;
 
   constructor(
     context?: string,
@@ -142,12 +328,23 @@ export class PinoLogger extends MiniLogger implements Logger {
   }
 
   /**
-   * @description Delegates a level-less action entry to the backing pino instance.
-   * @summary Actions carry no severity, so they are emitted through pino's `benchmark` channel - the only level that is always enabled at every configured threshold - and tagged with their `action`/`actionCode`. In `json` mode the record is passed as native structured fields; in `raw` mode the rendered line is preserved for backwards compatibility. Caller-supplied `meta` is sanitized with {@link stripReservedLogMeta} before merge, so reserved envelope keys are stripped and decaf/engine-owned fields remain authoritative.
+   * @description Emits a normalized record through Pino alongside configured transports.
+   * @summary First delivers the filtered record to record-aware transports via {@link MiniLogger.dispatchTransports} with `recordAwareOnly: true` and `record.filteredMessage` as the rendered fallback; string-only transports are excluded from this dispatch and are instead deduplicated and wired as guarded Pino destination streams or multistream targets in the constructor (unless a native Pino worker `transport` option is configured). Guarded destination writes isolate throwing native streams (caught, never thrown into the application), suppress reentrant/duplicate emits with a reentrancy guard, and notify existing stream `'error'` listeners safely. The record is then emitted through the backing pino instance: actions carry no severity, so they are emitted through pino's `benchmark` channel - the only level that is always enabled at every configured threshold - and tagged with their `action`/`actionCode`. In `json` mode the record is passed as native structured fields using the already-filtered metadata; in `raw` mode the rendered line is preserved for backwards compatibility. Error payloads (`err` and stack) are produced through {@link MiniLogger.serializeError}, so the serialized message, stack and extra own properties are filtered while the live {@link Error} instance remains on the record for record-aware transports. Caller-supplied `meta` is sanitized with {@link stripReservedLogMeta} before merge, so reserved envelope keys are stripped and decaf/engine-owned fields remain authoritative.
    * @param {LogRecord} record - The structured record to emit.
    * @return {void}
    */
   protected override emit(record: LogRecord): void {
+    if (this.emitting) return;
+    this.emitting = true;
+    try {
+      this.emitRecord(record);
+    } finally {
+      this.emitting = false;
+    }
+  }
+
+  private emitRecord(record: LogRecord): void {
+    this.dispatchTransports(record, record.filteredMessage, true);
     const isAction = record.action !== undefined;
     const level = isAction ? LogLevel.benchmark : (record.level as LogLevel);
     const structured = record.config.format === LoggingMode.JSON;
@@ -159,7 +356,12 @@ export class PinoLogger extends MiniLogger implements Logger {
       if (showMeta && safeMeta) Object.assign(payload, safeMeta);
       if (record.correlationId !== undefined)
         payload.correlationId = record.correlationId;
-      if (record.error) payload.err = record.error;
+      if (record.error)
+        payload.err = this.serializeError(
+          record.error,
+          record.config,
+          record.context
+        );
       if (record.errorCode !== undefined) payload.errorCode = record.errorCode;
       if (record.errorName !== undefined) payload.errorName = record.errorName;
       if (isAction) {
@@ -182,7 +384,12 @@ export class PinoLogger extends MiniLogger implements Logger {
       timestamp: undefined,
     });
     const payload: Record<string, unknown> = {};
-    if (record.error) payload.err = record.error;
+    if (record.error)
+      payload.err = this.serializeError(
+        record.error,
+        record.config,
+        record.context
+      );
     if (isAction) {
       payload.action = record.action;
       if (record.actionCode !== undefined)
@@ -196,32 +403,36 @@ export class PinoLogger extends MiniLogger implements Logger {
   }
 
   private callPino(level: LogLevel, ...args: unknown[]): void {
-    const methodName = toPinoLevel(level);
-    const emitter = (this.pino as unknown as Record<string, unknown>)[
-      methodName
-    ];
-    if (typeof emitter === "function") {
-      (emitter as (...a: unknown[]) => void).apply(this.pino, args);
-      return;
-    }
-    const fallback = (this.pino as unknown as { log?: unknown }).log;
-    if (typeof fallback !== "function") return;
-    if (args.length === 1 && typeof args[0] === "string") {
+    try {
+      const methodName = toPinoLevel(level);
+      const emitter = (this.pino as unknown as Record<string, unknown>)[
+        methodName
+      ];
+      if (typeof emitter === "function") {
+        (emitter as (...a: unknown[]) => void).apply(this.pino, args);
+        return;
+      }
+      const fallback = (this.pino as unknown as { log?: unknown }).log;
+      if (typeof fallback !== "function") return;
+      if (args.length === 1 && typeof args[0] === "string") {
+        (fallback as (payload: unknown) => void).call(this.pino, {
+          level: methodName,
+          msg: args[0],
+        });
+        return;
+      }
+      const payload =
+        args[0] && typeof args[0] === "object"
+          ? { ...(args[0] as Record<string, unknown>) }
+          : {};
       (fallback as (payload: unknown) => void).call(this.pino, {
+        ...payload,
         level: methodName,
-        msg: args[0],
+        msg: args[1],
       });
+    } catch {
       return;
     }
-    const payload =
-      args[0] && typeof args[0] === "object"
-        ? { ...(args[0] as Record<string, unknown>) }
-        : {};
-    (fallback as (payload: unknown) => void).call(this.pino, {
-      ...payload,
-      level: methodName,
-      msg: args[1],
-    });
   }
 
   /**
@@ -256,7 +467,7 @@ export class PinoLogger extends MiniLogger implements Logger {
 
   /**
    * @description Creates a child logger whose context is extended by the supplied method/class.
-   * @summary In addition to extending the decaf context this creates a native `pino.child` binding, so `for('method')` produces searchable native child bindings instead of only formatting the context into the message.
+   * @summary In addition to extending the decaf context this creates a native `pino.child` instance: in `raw` mode it installs a `context` child binding so `for('method')` produces searchable native child bindings, while in `json` mode the child is created with empty bindings so the single top-level `context` field is not duplicated.
    * @param {string|Function|object} [method] - The method, class, instance or context name.
    * @param {Partial<LoggingConfig>} [config] - Optional configuration overrides.
    * @param {...any[]} args - Reserved for factory compatibility.
@@ -311,8 +522,8 @@ export class PinoLogger extends MiniLogger implements Logger {
 
   /**
    * @description Creates a child logger using pino's native child bindings.
-   * @summary Mirrors pino's `child(bindings, options)` contract while keeping the decaf context in sync. A `context` (or `name`) binding extends the decaf context stack. In `json` mode the `context` binding is stripped before it reaches pino, because the record already writes a single stringified `context` field - this avoids duplicating the context as both a binding and a field. In `raw` mode the binding is kept so the native child still carries searchable context.
-   * @param {Record<string, unknown>} [bindings] - Native pino bindings; `context`/`name` also extend the decaf context.
+   * @summary Mirrors pino's `child(bindings, options)` contract while keeping the decaf context in sync. Before reaching pino, `bindings` are passed through the effective metadata filter chain by {@link MiniLogger.applyMetaFilters} (defensive clone via {@link sanitizeMeta} plus each filter's `filterMeta`), so auth headers and credentials in child bindings are redacted under the default {@link RedactingFilter}. If filtering throws, an empty bindings object is used (fail-closed). The decaf `nextContext` is then derived from the already-filtered `nativeBindings.context`/`name` values, so a secret-bearing `context`/`name` binding is redacted in both the extended decaf context stack and the raw native Pino binding; in `json` mode the `context` binding is stripped before it reaches pino (after `nextContext` is derived), because the record already writes a single stringified `context` field - this avoids duplicating the context as both a binding and a field. In `raw` mode the filtered binding is kept so the native child still carries searchable, redacted context.
+   * @param {Record<string, unknown>} [bindings] - Native pino bindings (filtered before emission); filtered `context`/`name` also extend the decaf context.
    * @param {Record<string, unknown>} [options] - Native pino child options forwarded unchanged.
    * @return {PinoLogger} A child logger wrapping the native child instance.
    */
@@ -320,16 +531,24 @@ export class PinoLogger extends MiniLogger implements Logger {
     bindings: Record<string, unknown> = {},
     options?: Record<string, unknown>
   ): PinoLogger {
+    let nativeBindings: Record<string, unknown>;
+    try {
+      nativeBindings = this.applyMetaFilters(
+        bindings,
+        this.getContextSegments(),
+        this.getConfigSnapshot()
+      ) as Record<string, unknown>;
+    } catch {
+      nativeBindings = {};
+    }
     const nextContext =
-      typeof bindings.context === "string"
-        ? bindings.context
-        : typeof bindings.name === "string"
-          ? bindings.name
+      typeof nativeBindings.context === "string"
+        ? nativeBindings.context
+        : typeof nativeBindings.name === "string"
+          ? nativeBindings.name
           : undefined;
-
-    let nativeBindings = bindings;
     if (this.config("format") === LoggingMode.JSON) {
-      nativeBindings = { ...bindings };
+      nativeBindings = { ...nativeBindings };
       delete nativeBindings.context;
     }
 
@@ -353,31 +572,95 @@ export class PinoLogger extends MiniLogger implements Logger {
   }
 
   /**
-   * @description Flushes pending log output from the backing pino logger.
-   * @summary Provides dual callback-vs-Promise semantics so the call shape works with both pino's callback `flush(cb)` and its Promise-returning `flush()`. When `cb` is supplied the flush is callback-driven and the method returns `void`; when `cb` is omitted the method returns whatever the driver returns (a `Promise<void>` on modern pino). When the driver exposes no `flush` method the callback is invoked immediately, or the method resolves without work. This widened `(cb?) => void | Promise<void>` signature is what lets callers `await logger.flush()` and still support callback-style teardown.
+   * @description Flushes pending log output from record-aware transports and the backing pino logger.
+   * @summary Starts the `flush()` hooks of configured record-aware transports via {@link MiniLogger.flushTransports} with `recordAwareOnly: true`, and flushes the backing pino driver when it exposes a `flush` method. When the Pino adapter built a multi-destination `multistream`, the installed aggregating `flush(cb)` flushes every underlying destination stream, waits for all of them, and propagates the first error. Both operations run concurrently and the returned Promise settles after both complete. Transport flush failures are isolated by the lifecycle runner; the driver `flush` lookup and invocation are guarded and a driver flush error (throwing getter, synchronous throw, callback error or rejected Promise) is reported through the callback or rejects the Promise. Supports both callback-style driver flush (`flush(cb)`) and Promise-returning `flush()`: when `cb` is supplied the method returns `void` and invokes the callback once both settle (with a driver error if one occurred); when `cb` is omitted it returns a Promise that resolves when both settle. When the driver exposes no `flush` method it resolves without driver work.
    * @param {function(Error): void} [cb] - Optional callback invoked with a flush error; passing it switches to callback mode.
-   * @return {void | Promise<void>} `void` in callback mode, otherwise the driver's flush result (a Promise).
+   * @return {void | Promise<void>} `void` in callback mode, otherwise a Promise that resolves when transport and driver flushing complete.
    */
-  flush(cb?: (err?: Error) => void): void | Promise<void> {
-    const flushFn = (this.pino as unknown as { flush?: unknown }).flush;
-    if (typeof flushFn !== "function") {
-      if (cb) cb();
-      return;
-    }
+  override flush(cb?: (err?: Error) => void): void | Promise<void> {
+    const transports = this.flushTransports(true);
+    const driver = (): Promise<void> =>
+      new Promise((resolve, reject) => {
+        let flushFn: unknown;
+        try {
+          flushFn = (this.pino as unknown as { flush?: unknown }).flush;
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        if (typeof flushFn !== "function") {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const done = (err?: unknown): void => {
+          if (settled) return;
+          settled = true;
+          if (err) reject(err);
+          else resolve();
+        };
+        try {
+          const result = (
+            flushFn as (callback: (err?: Error) => void) => unknown
+          ).call(this.pino, (err?: Error) => done(err));
+          if (
+            result !== null &&
+            result !== undefined &&
+            typeof (result as PromiseLike<unknown>).then === "function"
+          ) {
+            (result as PromiseLike<unknown>).then(
+              () => done(),
+              (err) => done(err)
+            );
+          } else if ((flushFn as { length?: number }).length === 0) {
+            done();
+          }
+        } catch (err) {
+          done(err);
+        }
+      });
     if (cb) {
-      (flushFn as (callback: (err?: Error) => void) => void).call(
-        this.pino,
-        cb
+      Promise.all([transports, driver()]).then(
+        () => cb(),
+        (err) => cb(err as Error)
       );
       return;
     }
-    return (flushFn as () => Promise<void> | void).call(this.pino);
+    return Promise.all([transports, driver()]).then(() => undefined);
   }
 
+  /**
+   * @description Closes record-aware transports and the backing pino logger.
+   * @summary Starts the optional `close()` hook of configured record-aware transports via {@link MiniLogger.closeTransports} with `recordAwareOnly: true` without awaiting it, then calls the pino driver's native `close` method when present. String-only transports remain owned by Pino's own destination lifecycle. Transport property probes and close errors are isolated by the lifecycle runner, and the driver `close` getter lookup as well as the invocation are guarded so a throwing getter or thrown close error is caught and shutdown cannot fail from this call.
+   * @return {void}
+   */
+  override close(): void {
+    void this.closeTransports(true);
+    try {
+      const closeFn = (this.pino as unknown as { close?: unknown }).close;
+      if (typeof closeFn === "function") {
+        (closeFn as () => void).call(this.pino);
+      }
+    } catch {
+      return;
+    }
+  }
+
+  /**
+   * @description Returns the active native Pino level name.
+   * @summary Reads the level directly from the backing Pino logger instance.
+   * @returns {string | undefined} The Pino level name.
+   */
   get level(): string | undefined {
     return this.pino.level;
   }
 
+  /**
+   * @description Updates the native Pino level and the decaf level mapping.
+   * @summary A falsy value is ignored; otherwise sets the backing Pino level and,
+   * when mappable, updates this logger's local decaf level configuration.
+   * @param {string | undefined} value - New Pino level name.
+   */
   set level(value: string | undefined) {
     if (!value) return;
     this.pino.level = value;

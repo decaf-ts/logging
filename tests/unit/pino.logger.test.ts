@@ -140,6 +140,9 @@ jest.mock("winston", () => {
   const transports = {
     Console: jest.fn(function Console(this: any, options: unknown) {
       this.options = options;
+      this.log = function log(_info: unknown, callback?: () => void) {
+        if (typeof callback === "function") callback();
+      };
     }),
   };
 
@@ -312,7 +315,11 @@ describe("PinoLogger", () => {
     new PinoLogger("Ctx", { transports: [sink] });
     // @ts-expect-error jest
     const [, destination] = getPinoFactory().mock.calls.at(-1) ?? [];
-    expect(destination).toBe(sink);
+    expect(destination).toBeDefined();
+    expect(destination).not.toBe(sink);
+    (destination as DestinationStream).write("guarded-line");
+    expect(sink.write).toHaveBeenCalledTimes(1);
+    expect(sink.write).toHaveBeenCalledWith("guarded-line");
   });
 
   it("leaves destination undefined when transports are omitted", () => {
@@ -352,7 +359,12 @@ describe("PinoLogger", () => {
     new PinoLogger("Ctx", { transports: [invalid, valid] });
     // @ts-expect-error jest
     const [, destination] = getPinoFactory().mock.calls.at(-1) ?? [];
-    expect(destination).toBe(valid);
+    expect(destination).toBeDefined();
+    expect(destination).not.toBe(valid);
+    (destination as DestinationStream).write("guarded-line");
+    expect(valid.write).toHaveBeenCalledTimes(1);
+    expect(valid.write).toHaveBeenCalledWith("guarded-line");
+    expect((invalid as { write?: unknown }).write).toBeUndefined();
   });
 
   it("creates child logger preserving Pino child bindings", () => {

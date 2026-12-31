@@ -1,7 +1,5 @@
 /**
- * @module Pino
- * @description This module provides an adapter for the Pino logger.
- * @summary This module exports the {@link PinoLogger} class.
- * @memberOf module:Logging
+ * @description Pino adapter entry point.
+ * @summary Exposes the {@link PinoLogger} implementation and {@link PinoFactory} for the `@decaf-ts/logging/pino` subpath export.
  */
 export * from "./pino";
