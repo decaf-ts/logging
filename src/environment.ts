@@ -64,6 +64,12 @@ export type AccumulatedEnvironment<T extends object = any> =
  */
 const EmptyValue = Symbol("EnvironmentEmpty");
 const ModelSymbol = Symbol("EnvironmentModel");
+/**
+ * @description Hidden key under which expanded seed values are stored.
+ * @summary Each {@link Environment} instance keeps a non-enumerable, writable record of the raw seed values passed to {@link Environment.expand}. Property getters read from this store (falling back to it after runtime environment lookups), setters write back into it, and {@link Environment.resolve} reads it to produce plain, proxy-free configuration values without enumerating or traversing the instance's proxied properties.
+ * @type {symbol}
+ */
+const ValuesSymbol = Symbol("EnvironmentValues");
 
 let environmentRevision = 0;
 
@@ -100,6 +106,12 @@ export class Environment<T extends object> extends ObjectAccumulator<T> {
   protected constructor() {
     super();
     Object.defineProperty(this, ModelSymbol, {
+      value: {},
+      writable: true,
+      enumerable: false,
+      configurable: false,
+    });
+    Object.defineProperty(this, ValuesSymbol, {
       value: {},
       writable: true,
       enumerable: false,
@@ -159,37 +171,143 @@ export class Environment<T extends object> extends ObjectAccumulator<T> {
 
   /**
    * @description Expands an object into the environment.
-   * @summary This method defines lazy properties that first consult runtime variables before falling back to seeded values. Each property defined here increments the environment revision returned by {@link getEnvironmentRevision}, and each later assignment through the generated property setter increments it again, invalidating cached logging configuration snapshots.
+   * @summary This method defines lazy properties that first consult runtime variables before falling back to the raw seed values held in the hidden {@link ValuesSymbol} store. Seed values are also merged into the model metadata. Each property defined here increments the environment revision returned by {@link getEnvironmentRevision}, and each later assignment through the generated property setter updates the hidden store and increments the revision again, invalidating cached logging configuration snapshots.
    * @template V - The type of the object being expanded.
    * @param {V} value - The object to expose through environment getters and setters.
    * @return {void}
    */
   protected override expand<V extends object>(value: V): void {
+    const values = (this as any)[ValuesSymbol] as Record<string, unknown>;
     Object.entries(value).forEach(([k, v]) => {
       environmentRevision++;
       Environment.mergeModel((this as any)[ModelSymbol], k, v);
+      values[k] = v;
       Object.defineProperty(this, k, {
         get: () => {
           const fromEnv = this.fromEnv(k);
           if (typeof fromEnv !== "undefined") return fromEnv;
-          if (v && typeof v === "object") {
-            if (Array.isArray(v)) return Environment.buildEnvProxy(v as any, [k]);
-            return Environment.buildEnvProxy(v as any, [k]);
+          const current = values[k];
+          if (current && typeof current === "object") {
+            if (Array.isArray(current))
+              return Environment.buildEnvProxy(current as any, [k]);
+            return Environment.buildEnvProxy(current as any, [k]);
           }
           // If the model provides an empty string, mark with EmptyValue so instance proxy can return undefined without enabling key composition
-          if (v === "") {
+          if (current === "") {
             return EmptyValue as unknown as V[keyof V];
           }
-          return v;
+          return current as V[keyof V];
         },
         set: (val: V[keyof V]) => {
-          v = val;
+          values[k] = val;
           environmentRevision++;
         },
         configurable: true,
         enumerable: true,
       });
     });
+  }
+
+  /**
+   * @description Recursively resolves a seed value into a plain, proxy-free copy.
+   * @summary Walks a seed value alongside its environment path so runtime environment overrides are applied at every depth. Empty-string seeds resolve to `undefined`; primitives and non-proxyable objects (objects with a prototype other than `Object.prototype` or `null`, such as class instances, dates, or functions) are returned unchanged; circular references are guarded with the `seen` set. Arrays are rebuilt from their indexed own values and only returned when non-empty. Plain objects are inspected through their own property descriptors without triggering getters, and a shallow copy is produced only when a descendant actually changed, preserving property attributes. Runtime reads are performed before descending into the seed value.
+   * @private
+   * @static
+   * @param {unknown} value - The raw seed value to resolve.
+   * @param {string[]} path - The path segments of `value` within the environment, used for runtime key lookup.
+   * @param {WeakSet<object>} seen - The set of currently visited objects used to break cycles.
+   * @return {unknown} The resolved plain value, or the original value when no runtime override or empty-string seed applies.
+   */
+  private static resolvePlain(
+    value: unknown,
+    path: string[],
+    seen: WeakSet<object>
+  ): unknown {
+    const { value: runtimeRaw } = Environment.readRuntimeForPath(path);
+    if (typeof runtimeRaw !== "undefined") {
+      return Environment.parseRuntimeValue(runtimeRaw);
+    }
+    if (value === "") return undefined;
+    if (!value || typeof value !== "object") return value;
+    if (!Environment.isProxyableObject(value)) return value;
+    if (seen.has(value)) return value;
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        const resolved: unknown[] = [];
+        const source = value as unknown[];
+        for (let index = 0; index < source.length; index++) {
+          const descriptor = Object.getOwnPropertyDescriptor(source, index);
+          const entry =
+            descriptor && "value" in descriptor ? descriptor.value : undefined;
+          resolved[index] = Environment.resolvePlain(
+            entry,
+            [...path, String(index)],
+            seen
+          );
+        }
+        return resolved.length ? resolved : value;
+      }
+      let changed = false;
+      const source = value as Record<string, unknown>;
+      const descriptors = Object.keys(source)
+        .map((key) => [key, Object.getOwnPropertyDescriptor(source, key)] as const)
+        .filter((entry): entry is readonly [string, PropertyDescriptor] =>
+          Boolean(entry[1])
+        );
+      const resolvedValues = new Map<string, unknown>();
+      descriptors.forEach(([childKey, descriptor]) => {
+        if (!("value" in descriptor)) return;
+        const next = Environment.resolvePlain(
+          descriptor.value,
+          [...path, childKey],
+          seen
+        );
+        if (next !== descriptor.value) changed = true;
+        resolvedValues.set(childKey, next);
+      });
+      if (!changed) return value;
+      const copy: Record<string, unknown> = {};
+      descriptors.forEach(([childKey, descriptor]) => {
+        if ("value" in descriptor) {
+          Object.defineProperty(copy, childKey, {
+            ...descriptor,
+            value: resolvedValues.get(childKey),
+          });
+        } else {
+          Object.defineProperty(copy, childKey, descriptor);
+        }
+      });
+      return copy;
+    } finally {
+      seen.delete(value);
+    }
+  }
+
+  /**
+   * @description Resolves a top-level environment key into a plain value.
+   * @summary Looks up `key` in the hidden {@link ValuesSymbol} store of the given environment (defaulting to the singleton {@link Environment.instance}) so the configured seed value can be resolved through {@link Environment.resolvePlain} without reading the instance's proxy-backed property getters. If plain resolution throws, the raw stored value is returned as a fallback. When the key is not present in the hidden store, the key's own value on the instance is returned if the instance owns it, otherwise `undefined` is returned so unknown keys never trigger environment key composition.
+   * @static
+   * @param {string} key - The top-level key to resolve.
+   * @param {unknown} [environment] - The environment instance to resolve from; defaults to the singleton environment.
+   * @return {unknown} The resolved plain value, or `undefined` when the key is absent.
+   */
+  static resolve(key: string, environment?: unknown): unknown {
+    const instance = (environment || Environment.instance<Environment<any>>()) as Environment<any>;
+    const values = (instance as any)[ValuesSymbol] as
+      | Record<string, unknown>
+      | undefined;
+    if (values && Object.prototype.hasOwnProperty.call(values, key)) {
+      try {
+        return Environment.resolvePlain(values[key], [key], new WeakSet());
+      } catch {
+        return values[key];
+      }
+    }
+    if (!Object.prototype.hasOwnProperty.call(instance, key)) {
+      return undefined;
+    }
+    return (instance as any)[key];
   }
 
   /**

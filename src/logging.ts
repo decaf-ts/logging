@@ -29,7 +29,11 @@ import {
   renderPattern,
   LogParameterDescriptor,
 } from "./logParameters";
-import { getEnvironmentRevision, LoggedEnvironment } from "./environment";
+import {
+  Environment,
+  getEnvironmentRevision,
+  LoggedEnvironment,
+} from "./environment";
 import { getObjectName, isClass, isFunction, isInstance } from "./utils";
 
 /**
@@ -41,6 +45,67 @@ import { getObjectName, isClass, isFunction, isInstance } from "./utils";
  * @memberOf module:Logging
  */
 export const ROOT_CONTEXT_SYMBOL = Symbol("MiniLoggerRootContext");
+
+/**
+ * @description The allowlist of keys included in the global logging configuration snapshot.
+ * @summary Combines the keys of {@link DefaultLoggingConfig} with the optional logging-only keys `app`, `correlationId`, `transports`, and `pinoOptions`, de-duplicated through a `Set`. {@link Logging.resolveConfigSnapshot} iterates only these keys, so unrelated environment entries accumulated into {@link LoggedEnvironment} (for example database credentials or arbitrary application settings) never leak into the frozen logging snapshot and never force environment proxy traversal.
+ * @type {string[]}
+ */
+const LOGGING_CONFIG_KEYS = Array.from(
+  new Set<string>([
+    ...Object.keys(DefaultLoggingConfig),
+    "app",
+    "correlationId",
+    "transports",
+    "pinoOptions",
+  ])
+);
+
+/**
+ * @description Per-logger cache of resolved configuration snapshots.
+ * @summary Maps each logger instance to the configuration snapshot built for it and the {@link Logging.getConfigVersion} revision at which it was built. Using a `WeakMap` instead of an instance field keeps the cache out of the logger's own enumerable keys (so object hashing and serialization never walk cached configuration or environment proxies) and allows entries to be garbage-collected with their logger. {@link MiniLogger.getConfigSnapshot} reuses an entry while its version matches the current revision, and {@link MiniLogger.setConfig} deletes the entry to force recomputation.
+ * @type {WeakMap<object, {version: number, snapshot: LoggingConfig}>}
+ */
+const configSnapshotCache = new WeakMap<
+  object,
+  { version: number; snapshot: LoggingConfig }
+>();
+
+/**
+ * @description Produces a plain, proxy-free deep clone of a configuration value.
+ * @summary Returns primitives and objects with a non-plain prototype unchanged, guards arrays and plain objects against cycles with `seen`, clones arrays recursively, and copies enumerable string-keyed own properties of plain objects (`Object.prototype` or `null` prototype) through their property descriptors so getters are not invoked and property attributes are preserved. Used by {@link Logging.resolveConfigSnapshot} for nested configuration such as `theme` and `redaction` so the frozen snapshot contains detached plain objects rather than `Environment` proxies.
+ * @param {unknown} value - The configuration value to clone.
+ * @param {WeakSet<object>} [seen=new WeakSet()] - The set of currently visited objects used to break cycles.
+ * @return {unknown} A plain clone for arrays and plain objects, or the original value for primitives and non-plain objects.
+ */
+const clonePlainConfigValue = (value: unknown, seen = new WeakSet<object>()): unknown => {
+  if (!value || typeof value !== "object") return value;
+  if (seen.has(value)) return value;
+  if (Array.isArray(value)) {
+    seen.add(value);
+    const cloned = value.map((entry) => clonePlainConfigValue(entry, seen));
+    seen.delete(value);
+    return cloned;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+  seen.add(value);
+  const cloned: Record<string, unknown> = {};
+  Object.keys(value as Record<string, unknown>).forEach((key) => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor) return;
+    if ("value" in descriptor) {
+      Object.defineProperty(cloned, key, {
+        ...descriptor,
+        value: clonePlainConfigValue(descriptor.value, seen),
+      });
+    } else {
+      Object.defineProperty(cloned, key, descriptor);
+    }
+  });
+  seen.delete(value);
+  return cloned;
+};
 
 const defaultRedactingFilter = new RedactingFilter();
 const activeTransportObjects = new WeakSet<object>();
@@ -214,16 +279,24 @@ export const stripReservedLogMeta = (
 export class MiniLogger implements Logger {
   protected context: string[];
   protected baseContext: string[];
-  private _configCache?: {
-    version: number;
-    snapshot: LoggingConfig;
-  };
+  /**
+   * @description This logger's local configuration overrides, if any.
+   * @summary Defined as a non-enumerable own property by the constructor and by {@link MiniLogger.createChild}, so `Object.keys`, object hashing, and serialization on a logger never traverse its local configuration or any environment proxies referenced by it. When present it is overlaid on the global snapshot in {@link MiniLogger.getConfigSnapshot} and read first by {@link MiniLogger.config}.
+   * @type {Partial<LoggingConfig> | undefined}
+   */
+  protected conf?: Partial<LoggingConfig>;
 
   constructor(
     context?: string,
-    protected conf?: Partial<LoggingConfig>,
+    conf?: Partial<LoggingConfig>,
     baseContext: string[] = []
   ) {
+    Object.defineProperty(this, "conf", {
+      value: conf,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
     this.baseContext = Array.isArray(baseContext) ? [...baseContext] : [];
     if (context) this.baseContext.push(context);
     this.context = [...this.baseContext];
@@ -238,7 +311,7 @@ export class MiniLogger implements Logger {
 
   /**
    * @description Creates a lightweight child logger without mutating the receiver.
-   * @summary Allocates the child with `Object.create(Object.getPrototypeOf(this))`, copies the receiver's own fields, then assigns fresh `baseContext`/`context` copies, the child `conf`, and the root-context marker, and clears the cached configuration snapshot. Because the prototype and copied fields are preserved, the child keeps the concrete logger subclass (`MiniLogger`, `PinoLogger`, `WinstonLogger`, or a custom subclass) and any subclass-specific state captured on the receiver.
+   * @summary Allocates the child with `Object.create(Object.getPrototypeOf(this))`, copies the receiver's own fields, then assigns fresh `baseContext`/`context` copies, defines the child `conf` as a non-enumerable own property, and sets the root-context marker. Because the prototype and copied fields are preserved, the child keeps the concrete logger subclass (`MiniLogger`, `PinoLogger`, `WinstonLogger`, or a custom subclass) and any subclass-specific state captured on the receiver. The per-logger snapshot cache is keyed by logger identity, so the new child starts with no cached configuration snapshot.
    * @param {string[]} context - The child's full context segments.
    * @param {Partial<LoggingConfig>} [conf] - The child configuration override object, stored by reference on the child.
    * @return {this} A new child logger of the same concrete type; the receiver is unchanged.
@@ -251,9 +324,13 @@ export class MiniLogger implements Logger {
     Object.assign(child, this as unknown as Record<string, unknown>);
     child.baseContext = [...this.baseContext];
     child.context = [...context];
-    child.conf = conf;
+    Object.defineProperty(child, "conf", {
+      value: conf,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
     (child as any)[ROOT_CONTEXT_SYMBOL] = [...child.baseContext];
-    child._configCache = undefined;
     return child;
   }
 
@@ -319,18 +396,18 @@ export class MiniLogger implements Logger {
 
   /**
    * @description Resolves the effective configuration for this logger, cached by global configuration revision.
-   * @summary Overlays this logger's local `conf` on the frozen global configuration snapshot from {@link Logging.getConfig}. The result is cached per logger keyed by {@link Logging.getConfigVersion}, so repeated lookups reuse the same object until the global logging configuration or environment changes or {@link MiniLogger.setConfig} clears the cache. Record building captures this snapshot once so every field of a single {@link LogRecord} is rendered from one consistent configuration.
+   * @summary Overlays this logger's local `conf` on the frozen global configuration snapshot from {@link Logging.getConfig}, which is restricted to the logging allowlist and contains plain values rather than environment proxies. The result is cached per logger in the module-level {@link configSnapshotCache} `WeakMap` keyed by {@link Logging.getConfigVersion}, so repeated lookups reuse the same object until the global logging configuration or environment changes or {@link MiniLogger.setConfig} deletes the cache entry. Because the cache lives outside the instance, it adds no enumerable or hidden fields to the logger. Record building captures this snapshot once so every field of a single {@link LogRecord} is rendered from one consistent configuration.
    * @return {LoggingConfig} The effective configuration snapshot for this logger.
    */
   protected getConfigSnapshot(): LoggingConfig {
     const version = Logging.getConfigVersion();
-    const cached = this._configCache;
+    const cached = configSnapshotCache.get(this);
     if (cached && cached.version === version) return cached.snapshot;
     const global = Logging.getConfig() as LoggingConfig;
     const snapshot: LoggingConfig = this.conf
       ? ({ ...global, ...this.conf } as LoggingConfig)
       : global;
-    this._configCache = { version, snapshot };
+    configSnapshotCache.set(this, { version, snapshot });
     return snapshot;
   }
 
@@ -1094,7 +1171,7 @@ export class MiniLogger implements Logger {
    */
   setConfig(config: Partial<LoggingConfig>): void {
     this.conf = { ...(this.conf || {}), ...config };
-    this._configCache = undefined;
+    configSnapshotCache.delete(this);
   }
 
   /**
@@ -1204,7 +1281,6 @@ export class Logging {
 
   private static _config: typeof LoggedEnvironment = LoggedEnvironment;
   private static _configRevision = 0;
-  private static _explicitConfigKeys = new Set<string>();
   private static _configSnapshot?: LoggingConfigSnapshot;
   private static _configSnapshotVersion = -1;
 
@@ -1223,13 +1299,12 @@ export class Logging {
 
   /**
    * @description Updates the global logging configuration.
-   * @summary Applies each supplied entry to the live global configuration, records the key as explicitly configured so it is included in subsequent snapshots, and advances the internal configuration revision, which invalidates cached {@link LoggingConfigSnapshot} values and per-logger configuration snapshots on their next lookup.
+   * @summary Applies each supplied entry to the live global configuration and advances the internal configuration revision, which invalidates cached {@link LoggingConfigSnapshot} values and per-logger configuration snapshots on their next lookup. Only keys present in the logging allowlist ({@link LOGGING_CONFIG_KEYS}: the {@link DefaultLoggingConfig} keys plus `app`, `correlationId`, `transports`, and `pinoOptions`) are reflected in subsequent snapshots; other keys set on the live environment do not appear in the frozen snapshot.
    * @param {Partial<LoggingConfig>} config - The configuration options to apply.
    * @return {void}
    */
   static setConfig(config: Partial<LoggingConfig>): void {
     Object.entries(config).forEach(([k, v]) => {
-      this._explicitConfigKeys.add(k);
       (this._config as any)[k] = v as any;
     });
     this._configRevision++;
@@ -1246,7 +1321,7 @@ export class Logging {
 
   /**
    * @description Returns the live internal global logging environment reference.
-   * @summary Exposes the underlying {@link LoggedEnvironment} instance used by the logging engine for internal hot paths such as root-context resolution. This is the live object, not a snapshot: callers must treat it as read-only and must not mutate it, because changes made outside {@link Logging.setConfig} are not tracked as explicit configuration updates and may leave cached snapshots inconsistent. Use {@link Logging.getConfig} for the frozen public snapshot.
+   * @summary Exposes the underlying {@link LoggedEnvironment} instance used by the logging engine for internal hot paths such as root-context resolution. This is the live object, not a snapshot: callers must treat it as read-only and must not mutate it, because direct mutations bypass {@link Logging.setConfig} revision tracking and may leave cached snapshots inconsistent. Use {@link Logging.getConfig} for the frozen public snapshot.
    * @return {AccumulatedEnvironment<any>} The live internal configuration reference.
    */
   static getConfigRef(): typeof LoggedEnvironment {
@@ -1255,7 +1330,7 @@ export class Logging {
 
   /**
    * @description Builds or reuses the frozen global configuration snapshot for the current revision token.
-   * @summary Collects the union of default logging keys, the optional `app` key, explicitly set configuration keys, and keys present on the live configuration reference; copies their current values into a new object and freezes it. The snapshot is cached and reused while {@link Logging.getConfigVersion} is unchanged, and rebuilt when logging configuration or environment mutations advance the revision.
+   * @summary Iterates only the fixed {@link LOGGING_CONFIG_KEYS} allowlist (the {@link DefaultLoggingConfig} keys plus `app`, `correlationId`, `transports`, and `pinoOptions`) and resolves each key through {@link Environment.resolve} into a plain value without traversing environment proxies; unrelated accumulated environment entries are excluded. The nested `theme` and `redaction` values are passed through {@link clonePlainConfigValue} so the snapshot holds detached plain objects, then the resulting object is frozen. The snapshot is cached and reused while {@link Logging.getConfigVersion} is unchanged, and rebuilt when logging configuration or environment mutations advance the revision.
    * @return {LoggingConfigSnapshot} The frozen configuration snapshot for the current revision.
    */
   private static resolveConfigSnapshot(): LoggingConfigSnapshot {
@@ -1267,15 +1342,13 @@ export class Logging {
       return this._configSnapshot;
     }
     const config = this.getConfigRef();
-    const keys = new Set<string>([
-      ...Object.keys(DefaultLoggingConfig),
-      "app",
-      ...this._explicitConfigKeys,
-      ...Object.keys(config),
-    ]);
     const snapshot: Record<string, unknown> = {};
-    keys.forEach((key) => {
-      snapshot[key] = (config as Record<string, unknown>)[key];
+    LOGGING_CONFIG_KEYS.forEach((key) => {
+      const resolved = Environment.resolve(key, config);
+      snapshot[key] =
+        key === "theme" || key === "redaction"
+          ? clonePlainConfigValue(resolved)
+          : resolved;
     });
     this._configSnapshot = Object.freeze(
       snapshot
@@ -1286,7 +1359,7 @@ export class Logging {
 
   /**
    * @description Gets a frozen snapshot of the current global logging configuration.
-   * @summary Returns a cached, frozen `LoggingConfigSnapshot` (a read-only `LoggingConfig` plus the optional `app` identifier) rather than the live {@link LoggedEnvironment} reference. The snapshot is reused while {@link Logging.getConfigVersion} is unchanged and rebuilt after {@link Logging.setConfig} or environment mutations advance the config/environment revision. Callers must not mutate the returned object; use {@link Logging.getConfigRef} only for internal read-only hot paths.
+   * @summary Returns a cached, frozen `LoggingConfigSnapshot` (a read-only `LoggingConfig` plus the optional `app` identifier) rather than the live {@link LoggedEnvironment} reference. Only the logging allowlist ({@link LOGGING_CONFIG_KEYS}) is included, with values resolved to plain data and nested `theme`/`redaction` objects cloned away from environment proxies. The snapshot is reused while {@link Logging.getConfigVersion} is unchanged and rebuilt after {@link Logging.setConfig} or environment mutations advance the config/environment revision. Callers must not mutate the returned object; use {@link Logging.getConfigRef} only for internal read-only hot paths.
    * @return {LoggingConfigSnapshot} A frozen snapshot of the current global configuration.
    */
   static getConfig(): LoggingConfigSnapshot {

@@ -343,6 +343,30 @@ LoggedEnvironment.accumulate({
 });
 ```
 
+### Configuration snapshots and `Environment.resolve()`
+
+`Logging.getConfig()` returns a cached, frozen snapshot containing only the logging configuration keys — the `DefaultLoggingConfig` keys plus `app`, `correlationId`, `transports` and `pinoOptions`. Values are resolved to plain data (no `Environment` proxies), and nested `theme`/`redaction` objects are detached copies, so the snapshot is safe to serialize or hash. Unrelated entries accumulated into `LoggedEnvironment` (such as `database` or application secrets above) are intentionally excluded and never appear in the snapshot.
+
+Use `Logging.getConfigRef()` when you need the live `LoggedEnvironment` reference instead; treat it as read-only because direct mutations bypass `Logging.setConfig()` revision tracking and may leave cached snapshots stale. To read an arbitrary accumulated key as a plain value with runtime environment overrides applied at every depth, use `Environment.resolve(key, environment?)`:
+
+```typescript
+import { Environment, Logging, LoggedEnvironment } from '@decaf-ts/logging';
+
+LoggedEnvironment.accumulate({
+  database: {
+    host: 'localhost',
+    port: 5432,
+  },
+});
+
+const snapshot = Logging.getConfig();
+// snapshot contains logging keys only; snapshot.database is undefined
+const database = Environment.resolve('database');
+// plain { host: 'localhost', port: 5432 }, with DATABASE__HOST / DATABASE__PORT overrides applied
+const liveConfig = Logging.getConfigRef();
+// live LoggedEnvironment reference; read-only
+```
+
 ## `LoggedClass`
 
 The `LoggedClass` is an abstract base class that provides a pre-configured logger instance to its subclasses.

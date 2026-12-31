@@ -46,7 +46,7 @@ Decaf’s logging toolkit keeps one fast MiniLogger at the core while exposing a
 
 Documentation available [here](https://decaf-ts.github.io/logging/)
 
-Minimal size: 106.1 KB kb gzipped
+Minimal size: 113.1 KB kb gzipped
 
 
 # Logging Library — Detailed Description
@@ -84,6 +84,9 @@ Core files and their roles
   - RedactingFilter: implements both `filter` and `filterMeta` to redact configured/default patterns in messages and nested string metadata values and to replace sensitive metadata keys wholesale. Key matching normalizes names (lowercase, non-alphanumeric stripped) and matches by equality plus prefix/suffix variants for configured keys with a normalized length of at least four (for example `clientSecret`, `PASSWORD_HASH`, `userPassword`, `x-api-key`) while preserving fields such as `X_Custom` and `userId`. Honors `redaction.enabled`, `replacement`, `keys` and `patterns`; skips invalid patterns; handles unreadable/proxy fields fail-closed; never throws into the pipeline.
   - sanitizeMeta: defensive, iterative deep clone used before metadata filtering — strips unsafe `__proto__`/`toJSON` keys, defines properties safely as own properties, preserves shared references as shared clones, converts `BigInt` to strings, drops functions/symbols, normalizes opaque values (`Date`/`RegExp` to strings, `Error` to a safe plain object with `name`/`message`/optional `stack`/`code`, `ArrayBuffer`/buffer views/`Map`/`Set` to `[ArrayBuffer …]`/`[ArrayBufferView …]`/`[Map size=N]`/`[Set size=N]` placeholders), replaces cycles with `[Circular]`, depth beyond 1000 with `[MaxDepth]`, and fails closed for unreadable getters (per-field `[Unreadable]`) and proxy roots (`{ unreadable: "[Unreadable]" }`), without mutating the input.
 
+- src/environment.ts: Environment accumulator and runtime resolution
+  - Environment: accumulates configuration objects and resolves runtime environment variables (double-underscore path delimiter, e.g. `DATABASE__HOST`) over seed values. `Environment.accumulate(...)` extends the singleton, `Environment.resolve(key, environment?)` returns a plain, proxy-free value for a top-level key with runtime overrides applied recursively (unrelated keys resolve to `undefined`), and `LoggedEnvironment` is the singleton seeded with `DefaultLoggingConfig`.
+
 - src/logging.ts: Implementations and static facade
   - MiniLogger: A small, dependency-light logger that:
     - Builds a single normalized `LogRecord` (level, context, message, meta, error, timestamp, action, config) and renders it once, so the console, Pino and Winston backends share the same fields instead of re-deriving them from a formatted string.
@@ -94,7 +97,7 @@ Core files and their roles
     - Supports custom rendered fields via `Logging.register(descriptor)` / `Logging.unregister(key)`; descriptors provide `key`, `render`, optional `shouldInclude` and `style`.
     - Dispatches each record to configured transports: `resolveTransportList` deduplicates by object identity and non-empty string `id`, record-aware transports receive `log(record)` (including the live `Error` instance) while string-only transports receive the rendered line, transport property probes (`log`/`write`/`flush`/`close`/`id`) are guarded against throwing getters, broken transports are isolated, and optional `flush()`/`close()` lifecycle hooks are supported.
   - Logging: The static entry point that:
-    - Holds global configuration (Logging.getConfig(), Logging.setConfig()).
+    - Holds global configuration (`Logging.setConfig()`, frozen allowlisted `Logging.getConfig()` snapshot with plain resolved values, and the live read-only `Logging.getConfigRef()` reference).
     - Creates loggers for arbitrary contexts (Logging.for(object|class|function|string, config?)).
     - Provides convenience static logging methods (benchmark, fatal, critical, error, warn, info, verbose, debug, trace, silly, action) delegating to a global logger instance.
     - Supports theming (Logging.theme) by applying Theme options through styled-string-builder when style=true.
@@ -145,7 +148,7 @@ Key behaviors
 - Nest interoperability: a decaf Logger can back a Nest application through `NestLoggerAdapter`/`toNestLoggerService` (from `@decaf-ts/integrations/nest/pino`), and an existing Nest LoggerService can be passed through unchanged.
 
 Public API surface
-- Classes: MiniLogger, Logging, LoggedClass, RedactingFilter; PinoLogger and WinstonLogger (optional adapters); NestLoggerAdapter (from `@decaf-ts/integrations/nest/pino`).
+- Classes: Environment, MiniLogger, Logging, LoggedClass, RedactingFilter; PinoLogger and WinstonLogger (optional adapters); NestLoggerAdapter (from `@decaf-ts/integrations/nest/pino`).
 - Helper functions: sanitizeMeta, isLogRecordTransport, isLogStringTransport, resolveTransportList.
 - Factories: PinoFactory, WinstonFactory.
 - Decorators: log, debug, info, verbose, silly.
@@ -503,6 +506,30 @@ LoggedEnvironment.accumulate({
     port: 5432,
   },
 });
+```
+
+### Configuration snapshots and `Environment.resolve()`
+
+`Logging.getConfig()` returns a cached, frozen snapshot containing only the logging configuration keys — the `DefaultLoggingConfig` keys plus `app`, `correlationId`, `transports` and `pinoOptions`. Values are resolved to plain data (no `Environment` proxies), and nested `theme`/`redaction` objects are detached copies, so the snapshot is safe to serialize or hash. Unrelated entries accumulated into `LoggedEnvironment` (such as `database` or application secrets above) are intentionally excluded and never appear in the snapshot.
+
+Use `Logging.getConfigRef()` when you need the live `LoggedEnvironment` reference instead; treat it as read-only because direct mutations bypass `Logging.setConfig()` revision tracking and may leave cached snapshots stale. To read an arbitrary accumulated key as a plain value with runtime environment overrides applied at every depth, use `Environment.resolve(key, environment?)`:
+
+```typescript
+import { Environment, Logging, LoggedEnvironment } from '@decaf-ts/logging';
+
+LoggedEnvironment.accumulate({
+  database: {
+    host: 'localhost',
+    port: 5432,
+  },
+});
+
+const snapshot = Logging.getConfig();
+// snapshot contains logging keys only; snapshot.database is undefined
+const database = Environment.resolve('database');
+// plain { host: 'localhost', port: 5432 }, with DATABASE__HOST / DATABASE__PORT overrides applied
+const liveConfig = Logging.getConfigRef();
+// live LoggedEnvironment reference; read-only
 ```
 
 ## `LoggedClass`
